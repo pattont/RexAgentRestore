@@ -205,7 +205,8 @@ and Codex come back as plain shells.
 
 ```text
  agent starts a chat ──► hook saves { pane ID → agent, chat ID, folder }
- you quit the agent  ──► your prompt returns, the saved chat is deleted
+ you quit the agent  ──► the pane record moves to recent backups
+ a launch fails      ──► the pane record stays active for another try
  Rex restarts        ──► shell is killed mid-chat, the saved chat is kept
  Rex restores pane   ──► same pane ID, new shell finds the saved chat and
                           runs the agent's resume command in that folder
@@ -214,10 +215,10 @@ and Codex come back as plain shells.
 1. **Save.** When an agent starts or switches chats, its hook (or plugin) runs
    `rex-agent-restore hook`. That saves the chat ID and folder under the Rex
    pane's ID (`$REX_BLOCK`), in `~/.local/state/rex-agent-restore/`.
-2. **Forget.** When you quit an agent normally, your shell's prompt comes back,
-   and the shell integration deletes that pane's saved chat. When Rex shuts
-   down, or your Mac logs out or restarts, the agent is killed rather than
-   quit, so the saved chat stays.
+2. **Handle exits.** A clean exit (status 0) or Ctrl+C (130) archives the
+   pane record. Other exit codes keep it active, including startup errors,
+   hangups and interruptions during a restart. Running another shell command
+   after a failed launch leaves the record intact.
 3. **Resume.** Rex keeps a pane's ID across restarts. When a restored pane's
    shell shows its first prompt and finds a saved chat, it runs the agent's
    resume command in the chat's folder and adds it to your shell history.
@@ -372,7 +373,7 @@ appends:
 # <<< rex-agent-restore <<<
 ```
 [That file](share/rex-agent-restore/rex-agent-restore.zsh) does nothing
-outside Rex. Inside Rex it adds one prompt hook. The hook deletes a pane's
+outside Rex. Inside Rex it adds one prompt hook. The hook archives a pane's
 saved chat when you quit the agent, and resumes the chat on the first prompt
 after Rex restores the pane.
 
@@ -430,6 +431,7 @@ From the command line:
 
 ```text
 rex-agent-restore list           show saved chats
+rex-agent-restore recent         show recent backups by pane
 rex-agent-restore capture        save the chats of agents running right now
 rex-agent-restore import-herdr   recreate herdr's workspaces in Rex
 rex-agent-restore resume         resume this pane's saved chat
@@ -437,6 +439,32 @@ rex-agent-restore resume-all     resume every saved chat whose pane is at a prom
 rex-agent-restore forget         forget this pane's saved chat (--all for every pane)
 rex-agent-restore doctor         check the setup
 ```
+
+### Recover chats after a failed restart
+
+If an agent reports an error and returns to the prompt, try
+`rex-agent-restore resume` in that pane, or run `rex-agent-restore resume-all`
+once for all saved panes. Automatic restores and `resume-all` stagger Codex
+launches to avoid starting every process at once.
+
+If the record is missing, run `rex-agent-restore recent` to see backups. The
+latest automatic removal per pane is kept in the state folder's `recent/`
+directory. This includes clean exits and closed panes found by `prune`.
+Records contain the same metadata as active records, including the folder
+and chat ID. Backups older than seven days expire on the next cleanup,
+`recent` or `recover`. Explicit `forget` commands create no backup.
+`forget --all` also clears recent backups.
+
+```sh
+rex-agent-restore recover --all    # fill missing records without replacing current ones
+rex-agent-restore list             # review the result
+rex-agent-restore resume-all       # launch saved chats in panes at a shell prompt
+```
+
+For a single chat, use `rex-agent-restore recover PANE_ID` with the short
+ID from `recent`. If the old pane is gone, open a new pane, run
+`rex-agent-restore recover PANE_ID --here`, then `rex-agent-restore resume`.
+Recovery alone never sends commands to a terminal.
 
 ## Settings
 
@@ -448,6 +476,7 @@ as environment variables.
 | `REX_AGENT_RESTORE_MODE=auto` | resume on its own (default) |
 | `REX_AGENT_RESTORE_MODE=prompt` | type the resume command and wait for you to press Enter |
 | `REX_AGENT_RESTORE_MODE=off` | do nothing; use the palette actions instead |
+| `REX_AGENT_RESTORE_CODEX_INTERVAL_MS=750` | Codex launch interval in milliseconds for automatic restores and `resume-all`. Set to `0` to disable staggering. |
 | `REX_AGENT_RESTORE_<AGENT>_ARGS="..."` | extra arguments for that agent's resume command, e.g. `REX_AGENT_RESTORE_CLAUDE_ARGS="--model opus"` |
 | `REX_AGENT_RESTORE_REX_RESUMES="claude"` | agents left to Rex's own resume, in terminals where Rex has it (default `claude`; space-separated; empty resumes them here too) |
 | `REX_AGENT_RESTORE_DISABLE=1` | stop saving chats |

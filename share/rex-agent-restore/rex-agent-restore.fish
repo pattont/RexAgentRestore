@@ -6,15 +6,10 @@
 #
 # - Every agent started from this shell is tagged with a per-shell token.
 # - When the prompt comes back and the pane's saved chat carries this shell's
-#   token, the agent has exited normally, so the saved chat is deleted.
+#   token, the exit status decides whether to archive it or keep it active.
 # - On the first prompt of a pane Rex restored, the saved chat carries an
 #   older shell's token, so the chat is resumed.
 #
-# TODO: this is the third copy (with the zsh and bash files) of the
-# forget-or-resume logic: the killed exit codes, the shell_token match and the
-# state file path. Move it into a `rex-agent-restore` subcommand before adding
-# a fourth shell, and keep only how each shell runs the plan here.
-
 status is-interactive; or return 0
 test -n "$REX_BLOCK"; or return 0
 # The `path` builtin below is new in fish 3.5.
@@ -47,12 +42,6 @@ else
 end
 set -gx REX_AGENT_RESTORE_SHELL_TOKEN "$fish_pid-"(random)(random)"-"(date +%s)
 
-# Killed by a hang-up (Rex shut down), SIGTERM or SIGKILL (the Mac logging out
-# or restarting) rather than quit: keep the chat. See rex-agent-restore.zsh.
-function _rex_agent_restore_killed
-    contains -- $argv[1] 129 137 143
-end
-
 function _rex_agent_restore_postexec --on-event fish_postexec
     # fish_prompt handlers don't see the last command's status, so keep it.
     set -g _rex_agent_restore_status $status
@@ -60,11 +49,8 @@ function _rex_agent_restore_postexec --on-event fish_postexec
     # empty line fires fish_prompt without fish_postexec, and that must not
     # count as the resume command having run.
     if test $_rex_agent_restore_resumed = 1
-        # That was the resume command. The chat had its chance: keep it only
-        # if the agent was killed.
         set -g _rex_agent_restore_resumed 0
-        _rex_agent_restore_killed $_rex_agent_restore_status
-        or command rm -f -- $_rex_agent_restore_file
+        "$_rex_agent_restore_bin" finish $_rex_agent_restore_status
     end
 end
 
@@ -110,7 +96,7 @@ function _rex_agent_restore_prompt --on-event fish_prompt
         set -l body (string collect < $_rex_agent_restore_file)
         if test -n "$REX_AGENT_RESTORE_SHELL_TOKEN"; and string match -q -- "*\"shell_token\":\"$REX_AGENT_RESTORE_SHELL_TOKEN\"*" $body
             # An agent started from this shell has exited.
-            _rex_agent_restore_killed $st; or command rm -f -- $_rex_agent_restore_file
+            "$_rex_agent_restore_bin" finish $st
         else if test $_rex_agent_restore_first = 1; and test $_rex_agent_restore_nested = 0
             _rex_agent_restore_run
         end

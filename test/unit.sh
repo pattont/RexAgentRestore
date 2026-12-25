@@ -24,6 +24,7 @@ unset ZDOTDIR XDG_CONFIG_HOME XDG_STATE_HOME CLAUDE_CONFIG_DIR CODEX_HOME GROK_H
 unset REX_AGENT_RESTORE_MODE REX_AGENT_RESTORE_DISABLE GROK_SESSION_ID CODEX_THREAD_ID
 # Rex sets this in terminals with Program Resume; tests opt in per case.
 unset OSC7577_TOKEN REX_AGENT_RESTORE_REX_RESUMES
+unset REX_AGENT_RESTORE_CODEX_INTERVAL_MS
 export SHELL=/bin/zsh
 export REX_AGENT_RESTORE_STATE_DIR="$T/state"
 export REX_AGENT_RESTORE_CONFIG="$T/config"
@@ -119,7 +120,7 @@ check "uninstall removes every shell block" '! grep -q rex-agent-restore "$HOME/
 
 rm -rf "$HOME"; mkdir -p "$HOME"
 out="$(SHELL=/opt/homebrew/bin/nu "$BIN" install --agents claude --no-rex 2>&1)"; rc=$?
-check "an unsupported login shell still installs" '[ "$rc" = 0 ]' "$out"
+check "an unsupported login shell still installs" "[ $rc = 0 ]" "$out"
 check "an unsupported login shell gets no zshrc or bashrc" '[ ! -e "$HOME/.zshrc" ] && [ ! -e "$HOME/.bashrc" ]' "$out"
 check "an unsupported login shell is reported" 'echo "$out" | grep -q "unsupported shell: nu"' "$out"
 check "an unsupported login shell isn't told to reload its shell" '! echo "$out" | grep -q "load the shell part"' "$out"
@@ -127,9 +128,9 @@ rm -rf "$HOME"; mkdir -p "$HOME"
 SHELL=/bin/bash "$BIN" install --agents claude --no-rex >/dev/null 2>&1
 check "a bash login shell gets a bashrc block" 'grep -q "rex-agent-restore.bash" "$HOME/.bashrc" && [ ! -e "$HOME/.zshrc" ]'
 rm -rf "$HOME"; mkdir -p "$HOME"
-out="$(SHELL= "$BIN" install --agents claude --no-rex 2>&1)"
+out="$(SHELL='' "$BIN" install --agents claude --no-rex 2>&1)"
 check "no \$SHELL skips the shell part without calling it unsupported" 'echo "$out" | grep -q "skipped" && ! echo "$out" | grep -q "unsupported" && ! echo "$out" | grep -q "load the shell part" && [ ! -e "$HOME/.zshrc" ]' "$out"
-out="$(SHELL= "$BIN" install --agents claude --shell bash --no-rex 2>&1)"
+out="$(SHELL='' "$BIN" install --agents claude --shell bash --no-rex 2>&1)"
 check "no \$SHELL is named in the reload hint" 'echo "$out" | grep -q "your login shell (not set)"' "$out"
 rm -rf "$HOME"; mkdir -p "$HOME"
 FC="$HOME/.config/fish/conf.d/rex-agent-restore.fish"
@@ -315,7 +316,6 @@ export PATH="$T/fakebin:$PATH"
 run_hook claude claude "$(json SessionStart "id'with quote")" REX_BLOCK=$B1
 cmd="$(REX_BLOCK=$B1 "$BIN" resume-command)"
 check "resume command survives quotes in the folder and ID" '[ "$(eval "printf \"%s\\n\" $(printf "%s" "$cmd" | sed "s/^cd -- //; s/ && claude --resume / /")" | tr "\n" "|")" = "$CWD|id'"'"'with quote|" ]' "$cmd"
-REX_AGENT_RESTORE_CLAUDE_ARGS='--model opus'
 cmd="$(REX_BLOCK=$B1 REX_AGENT_RESTORE_CLAUDE_ARGS='--model opus' "$BIN" resume-command)"
 check "extra resume arguments are added" 'case "$cmd" in *" --model opus") true ;; *) false ;; esac' "$cmd"
 plan="$(REX_BLOCK=$B1 "$BIN" restore-plan)"
@@ -348,7 +348,7 @@ check "rex resume: older Rex (no OSC7577_TOKEN) still gets a restore plan" 'REX_
 plan="$(REX_BLOCK=$B9 OSC7577_TOKEN=t "$BIN" restore-plan)"
 check "rex resume: a claude chat saved earlier isn't resumed again" '[ -z "$plan" ] && [ ! -e "$F9" ]' "$plan"
 run_hook claude claude "$(json SessionStart rx-5)" REX_BLOCK=$B9
-plan="$(REX_BLOCK=$B9 OSC7577_TOKEN=t REX_AGENT_RESTORE_REX_RESUMES= "$BIN" restore-plan)"
+plan="$(REX_BLOCK=$B9 OSC7577_TOKEN=t REX_AGENT_RESTORE_REX_RESUMES='' "$BIN" restore-plan)"
 check "rex resume: an empty setting resumes claude here too" 'printf "%s\n" "$plan" | sed -n 3p | grep -q "claude --resume"' "$plan"
 rm -f "$F9"
 
@@ -451,6 +451,46 @@ check "list --json is an array" '[ "$("$BIN" list --json | jq length)" = 1 ]'
 "$BIN" forget 00000001 >/dev/null
 check "forget accepts a short pane ID" '[ ! -e "$F1" ]'
 
+echo "startup failures, staggered launches and recovery"
+test_recovery() {
+  local file backup mode i
+  local REX_AGENT_RESTORE_STATE_DIR REX_BLOCK REX_AGENT_RESTORE_SHELL_TOKEN REX_AGENT_RESTORE_CODEX_INTERVAL_MS
+  # Exercise a shared state directory with independent restore processes.
+  export REX_AGENT_RESTORE_STATE_DIR="$T/recovery" REX_BLOCK="$B1"
+  export REX_AGENT_RESTORE_SHELL_TOKEN=current
+  export REX_AGENT_RESTORE_CODEX_INTERVAL_MS=150
+  file="$T/recovery/panes/${B1#block:}.json"
+  backup="$T/recovery/recent/${B1#block:}.json"
+  mkdir -p "$T/recovery/panes"
+  jq -cn --arg b "$B1" --arg c "$CWD" '{block_id:$b,agent:"codex",chat_id:"retry-me",cwd:$c,shell_token:"current"}' > "$file"
+  "$BIN" finish 1 2>/dev/null
+  check "failure disowns a current-shell hook record" '[ "$(jq -r .shell_token "$file")" = "" ] && [ "$(jq -r .chat_id "$file")" = retry-me ]'
+  for mode in off prompt; do
+    REX_AGENT_RESTORE_MODE=$mode "$BIN" restore-plan >/dev/null
+  done
+  check "off and prompt modes reserve no slots" '[ ! -e "$T/recovery/codex-slots" ]'
+  REX_AGENT_RESTORE_CODEX_INTERVAL_MS=0 "$BIN" restore-plan >/dev/null
+  check "interval zero bypasses the queue" '[ ! -e "$T/recovery/codex-slots" ]'
+  for i in 1 2 3 4; do
+    "$BIN" restore-plan > "$T/plan-$i" &
+  done
+  wait
+  check "simultaneous Codex plans claim different slots" '[ "$(ls "$T/recovery/codex-slots" | wc -l)" -eq 4 ] && [ "$(grep -l retry-me "$T"/plan-* | wc -l)" -eq 4 ]'
+  touch -t 202001010000 "$file"
+  "$BIN" finish 0
+  check "clean exit backs up even an old record" '[ ! -e "$file" ] && "$BIN" recent --json | grep -q retry-me'
+  REX_BLOCK=block:new "$BIN" recover 00000001 --here >/dev/null
+  check "recover into another pane remaps the record" '[ "$(jq -r .block_id "$T/recovery/panes/new.json")" = block:new ]'
+  "$BIN" recover --all >/dev/null
+  check "bulk recovery restores missing records" '[ "$(jq -r .chat_id "$file")" = retry-me ]'
+  echo '{"chat_id":"newer"}' > "$file"
+  "$BIN" recover --all >/dev/null
+  check "recovery never overwrites a newer chat" '! "$BIN" recover "$B1" 2>/dev/null && grep -q newer "$file"'
+  touch -t 202001010000 "$backup"
+  check "expired backups cannot be recovered" '[ "$("$BIN" recent --json)" = "[]" ] && [ ! -e "$backup" ]'
+}
+test_recovery
+
 echo "zsh integration"
 if command -v zsh >/dev/null 2>&1; then
   ZS="$ROOT/share/rex-agent-restore/rex-agent-restore.zsh"
@@ -458,32 +498,36 @@ if command -v zsh >/dev/null 2>&1; then
   # A record from an earlier shell, as Rex leaves it after a restart.
   jq -cn --arg b $B1 --arg c "$CWD" '{block_id:$b, agent:"claude", chat_id:"old-chat", cwd:$c, shell_token:"old-shell"}' > "$F1"
   printf '#!/bin/sh\necho "fake claude $*" >> "%s"\nexit 0\n' "$T/agent.log" > "$T/fakebin/claude"
-  out="$(cd "$T" && REX_BLOCK=$B1 _REX_AGENT_RESTORE_OWNER= zsh -f -i -c "source '$ZS'; _rex_agent_restore_precmd; print -r -- \"pwd=\$PWD\"" 2>&1)"
+  out="$(cd "$T" && REX_BLOCK=$B1 _REX_AGENT_RESTORE_OWNER='' zsh -f -i -c "source '$ZS'; _rex_agent_restore_precmd; print -r -- \"pwd=\$PWD\"" 2>&1)"
   check "first prompt resumes the saved chat" 'grep -q "fake claude --resume old-chat" "$T/agent.log"' "$out"
   check "resume runs in the saved folder" 'echo "$out" | grep -qF "pwd=$CWD"' "$out"
   check "record is forgotten after the resumed agent exits" '[ ! -e "$F1" ]'
+  printf '#!/bin/sh\nexit 1\n' > "$T/fakebin/codex"
+  jq -cn --arg b "$B1" --arg c "$CWD" '{block_id:$b, agent:"codex", chat_id:"failed", cwd:$c, shell_token:"old"}' > "$F1"
+  out="$(REX_BLOCK=$B1 _REX_AGENT_RESTORE_OWNER='' zsh -f -i -c "source '$ZS'; _rex_agent_restore_precmd; true; _rex_agent_restore_precmd" 2>&1)"
+  check "zsh: failed resume survives subsequent prompts" 'grep -q failed "$F1" && echo "$out" | grep -q "Saved chat kept"' "$out"
 
   : > "$T/agent.log"
   jq -cn --arg b $B1 '{block_id:$b, agent:"claude", chat_id:"old-chat", cwd:"/", shell_token:"old-shell"}' > "$F1"
   REX_BLOCK=$B1 _REX_AGENT_RESTORE_OWNER=$B1 zsh -f -i -c "source '$ZS'; _rex_agent_restore_precmd" >/dev/null 2>&1
   check "a nested shell in the same pane doesn't resume" '[ ! -s "$T/agent.log" ] && [ -e "$F1" ]'
 
-  REX_BLOCK=$B1 _REX_AGENT_RESTORE_OWNER= REX_AGENT_RESTORE_MODE=off zsh -f -i -c "source '$ZS'; _rex_agent_restore_precmd" >/dev/null 2>&1
+  REX_BLOCK=$B1 _REX_AGENT_RESTORE_OWNER='' REX_AGENT_RESTORE_MODE=off zsh -f -i -c "source '$ZS'; _rex_agent_restore_precmd" >/dev/null 2>&1
   check "off mode doesn't resume and keeps the record" '[ ! -s "$T/agent.log" ] && [ -e "$F1" ]'
 
   # A record written by an agent started from this same shell is removed at
   # the next prompt.
-  out="$(REX_BLOCK=$B1 _REX_AGENT_RESTORE_OWNER= zsh -f -i -c "source '$ZS'; _rex_agent_restore_first=0; jq -cn --arg t \"\$REX_AGENT_RESTORE_SHELL_TOKEN\" '{shell_token:\$t}' > '$F1'; true; _rex_agent_restore_precmd; [[ -e '$F1' ]] && print kept || print removed" 2>&1)"
+  out="$(REX_BLOCK=$B1 _REX_AGENT_RESTORE_OWNER='' zsh -f -i -c "source '$ZS'; _rex_agent_restore_first=0; jq -cn --arg t \"\$REX_AGENT_RESTORE_SHELL_TOKEN\" '{shell_token:\$t}' > '$F1'; true; _rex_agent_restore_precmd; [[ -e '$F1' ]] && print kept || print removed" 2>&1)"
   check "agent that exited normally is forgotten at the prompt" '[ "$out" = removed ]' "$out"
-  out="$(REX_BLOCK=$B1 _REX_AGENT_RESTORE_OWNER= zsh -f -i -c "source '$ZS'; _rex_agent_restore_first=0; jq -cn --arg t \"\$REX_AGENT_RESTORE_SHELL_TOKEN\" '{shell_token:\$t}' > '$F1'; (exit 129); _rex_agent_restore_precmd; [[ -e '$F1' ]] && print kept || print removed" 2>&1)"
+  out="$(REX_BLOCK=$B1 _REX_AGENT_RESTORE_OWNER='' zsh -f -i -c "source '$ZS'; _rex_agent_restore_first=0; jq -cn --arg t \"\$REX_AGENT_RESTORE_SHELL_TOKEN\" '{shell_token:\$t}' > '$F1'; (exit 129); _rex_agent_restore_precmd; [[ -e '$F1' ]] && print kept || print removed" 2>&1)"
   check "agent that was hung up on is kept" '[ "$out" = kept ]' "$out"
   for st in 137 143; do
-    out="$(REX_BLOCK=$B1 _REX_AGENT_RESTORE_OWNER= zsh -f -i -c "source '$ZS'; _rex_agent_restore_first=0; jq -cn --arg t \"\$REX_AGENT_RESTORE_SHELL_TOKEN\" '{shell_token:\$t}' > '$F1'; (exit $st); _rex_agent_restore_precmd; [[ -e '$F1' ]] && print kept || print removed" 2>&1)"
+    out="$(REX_BLOCK=$B1 _REX_AGENT_RESTORE_OWNER='' zsh -f -i -c "source '$ZS'; _rex_agent_restore_first=0; jq -cn --arg t \"\$REX_AGENT_RESTORE_SHELL_TOKEN\" '{shell_token:\$t}' > '$F1'; (exit $st); _rex_agent_restore_precmd; [[ -e '$F1' ]] && print kept || print removed" 2>&1)"
     check "agent killed at logout or restart (exit $st) is kept" '[ "$out" = kept ]' "$out"
   done
-  out="$(REX_BLOCK=$B1 _REX_AGENT_RESTORE_OWNER= zsh -f -i -c "source '$ZS'; _rex_agent_restore_first=0; jq -cn --arg t \"\$REX_AGENT_RESTORE_SHELL_TOKEN\" '{shell_token:\$t}' > '$F1'; (exit 130); _rex_agent_restore_precmd; [[ -e '$F1' ]] && print kept || print removed" 2>&1)"
+  out="$(REX_BLOCK=$B1 _REX_AGENT_RESTORE_OWNER='' zsh -f -i -c "source '$ZS'; _rex_agent_restore_first=0; jq -cn --arg t \"\$REX_AGENT_RESTORE_SHELL_TOKEN\" '{shell_token:\$t}' > '$F1'; (exit 130); _rex_agent_restore_precmd; [[ -e '$F1' ]] && print kept || print removed" 2>&1)"
   check "agent quit with Ctrl+C (exit 130) is forgotten" '[ "$out" = removed ]' "$out"
-  out="$(REX_BLOCK= zsh -f -i -c "source '$ZS'; print \${+functions[_rex_agent_restore_precmd]}" 2>&1)"
+  out="$(REX_BLOCK='' zsh -f -i -c "source '$ZS'; print \${+functions[_rex_agent_restore_precmd]}" 2>&1)"
   check "outside Rex the integration does nothing" '[ "$out" = 0 ]' "$out"
 else
   echo "  skip (zsh not found)"
@@ -493,9 +537,12 @@ echo "bash integration"
 BS="$ROOT/share/rex-agent-restore/rex-agent-restore.bash"
 : > "$T/agent.log"
 jq -cn --arg b $B1 --arg c "$CWD" '{block_id:$b, agent:"claude", chat_id:"bash-chat", cwd:$c, shell_token:"old-shell"}' > "$F1"
-REX_BLOCK=$B1 _REX_AGENT_RESTORE_OWNER= bash --norc -i -c "source '$BS'; _rex_agent_restore_prompt" >/dev/null 2>&1
+REX_BLOCK=$B1 _REX_AGENT_RESTORE_OWNER='' bash --norc -i -c "source '$BS'; _rex_agent_restore_prompt" >/dev/null 2>&1
 check "bash: first prompt resumes the saved chat" 'grep -q "fake claude --resume bash-chat" "$T/agent.log"'
 check "bash: record forgotten after exit" '[ ! -e "$F1" ]'
+jq -cn --arg b "$B1" --arg c "$CWD" '{block_id:$b, agent:"codex", chat_id:"failed", cwd:$c, shell_token:"old"}' > "$F1"
+REX_BLOCK=$B1 _REX_AGENT_RESTORE_OWNER='' bash --norc -i -c "source '$BS'; _rex_agent_restore_prompt; true; _rex_agent_restore_prompt" >/dev/null 2>&1
+check "bash: failed resume survives subsequent prompts" 'grep -q failed "$F1"'
 
 echo "fish integration"
 if command -v fish >/dev/null 2>&1; then
@@ -503,7 +550,7 @@ if command -v fish >/dev/null 2>&1; then
   # Fish types the resume command into the pane through Rex: a fake rex logs it.
   printf '#!/bin/sh\nprintf "%%s|" "$@" >> "%s"\necho >> "%s"\nexit ${FAKE_REX_EXIT:-0}\n' "$T/rex.log" "$T/rex.log" > "$T/fakebin/rex"
   chmod +x "$T/fakebin/rex"
-  fish_run() { REX_BLOCK=$B1 _REX_AGENT_RESTORE_OWNER= fish --no-config -i -c "source '$FS'; $1" 2>&1; }
+  fish_run() { REX_BLOCK=$B1 _REX_AGENT_RESTORE_OWNER='' fish --no-config -i -c "source '$FS'; $1" 2>&1; }
   old_record() { jq -cn --arg b $B1 --arg c "$CWD" '{block_id:$b, agent:"claude", chat_id:"fish-chat", cwd:$c, shell_token:"old-shell"}' > "$F1"; }
   kept() { echo "; test -e '$F1'; and echo STATE=kept; or echo STATE=removed"; }
 
@@ -518,6 +565,8 @@ if command -v fish >/dev/null 2>&1; then
   old_record
   out="$(fish_run "emit fish_prompt; sh -c 'exit 143'; emit fish_postexec$(kept)")"
   check "fish: record is kept when the resumed agent is killed" 'echo "$out" | grep -q STATE=kept' "$out"
+  out="$(fish_run "emit fish_prompt; false; emit fish_postexec; emit fish_prompt$(kept)")"
+  check "fish: failed resume survives subsequent prompts" 'echo "$out" | grep -q STATE=kept' "$out"
   old_record
   out="$(fish_run "emit fish_prompt; emit fish_prompt$(kept)")"
   check "fish: an empty Enter before the resume command runs keeps the record" 'echo "$out" | grep -q STATE=kept' "$out"
@@ -545,7 +594,7 @@ if command -v fish >/dev/null 2>&1; then
   done
   out="$(fish_run "echo \$REX_AGENT_RESTORE_SHELL_TOKEN")"
   check "fish: shell token has a random part" 'echo "$out" | grep -Eq "^[0-9]+-[0-9]+-[0-9]+$"' "$out"
-  out="$(REX_BLOCK= fish --no-config -i -c "source '$FS'; functions -q _rex_agent_restore_prompt; and echo defined; or echo none" 2>&1)"
+  out="$(REX_BLOCK='' fish --no-config -i -c "source '$FS'; functions -q _rex_agent_restore_prompt; and echo defined; or echo none" 2>&1)"
   check "fish: outside Rex the integration does nothing" '[ "$out" = none ]' "$out"
   rm -f "$F1" "$T/fakebin/rex"
 else

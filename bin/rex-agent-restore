@@ -6,8 +6,8 @@
 #      `rex-agent-restore hook` when a chat starts. The hook saves the chat ID
 #      for the Rex pane it runs in. Where Rex has Program Resume (OSC 7577),
 #      Claude Code is left to Rex; see rex_resumes.
-#   2. Your shell's prompt hook deletes that record when the agent exits
-#      normally, so only chats that were cut off by a restart are kept.
+#   2. Your shell archives the record on a clean exit. A failed launch or
+#      an interrupted session keeps its active record for the next restart.
 #   3. When Rex restores a pane, the new shell finds the record for its pane
 #      and resumes the chat.
 #
@@ -25,6 +25,7 @@ PROG="rex-agent-restore"
 
 STATE_DIR="${REX_AGENT_RESTORE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/rex-agent-restore}"
 PANES_DIR="$STATE_DIR/panes"
+RECENT_DIR="$STATE_DIR/recent"
 CONFIG_FILE="${REX_AGENT_RESTORE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/rex-agent-restore/config}"
 
 # Every shell the installer can set up (see install_shell).
@@ -356,7 +357,7 @@ EOF
   if rex_resumes "$agent"; then
     # Rex resumes this chat itself. Drop what this pane had saved before, so
     # the shell doesn't start an older chat when you quit this one.
-    record_path "$REX_BLOCK" >/dev/null 2>&1 && rm -f "$(record_path "$REX_BLOCK")"
+    record_path "$REX_BLOCK" >/dev/null 2>&1 && archive_record "$(record_path "$REX_BLOCK")"
     debug "skip: Rex resumes $agent itself"
     return 0
   fi
@@ -384,7 +385,14 @@ EOF
   [ -n "$sid" ] || { debug "skip: no session id"; return 0; }
   [ -n "$cwd" ] || cwd="$PWD"
 
-  write_record "$REX_BLOCK" "${REX_SESSION:-}" "${REX_SERVER:-}" "$agent" "$sid" "$cwd" \
+  # Recent Rex versions export the pane ID without its session. Remember
+  # the session too so prune can distinguish closed panes from lost servers.
+  local session="${REX_SESSION:-}"
+  if [ -z "$session" ] && [ -n "${REX_SERVER:-}" ] && have rex; then
+    session="$(rexc --timeout 1s whoami --json 2>/dev/null |
+      jq -r --arg b "$REX_BLOCK" 'select(.block_id == $b) | .session_id // empty')"
+  fi
+  write_record "$REX_BLOCK" "$session" "${REX_SERVER:-}" "$agent" "$sid" "$cwd" \
     "$source" "${REX_AGENT_RESTORE_SHELL_TOKEN:-}" "${agent_pid:-0}" || return 0
   debug "recorded $agent $sid for $REX_BLOCK (source=$source)"
 
@@ -412,6 +420,67 @@ maybe_prune_in_background() {
 # ---------------------------------------------------------------- records
 
 record_field() { jq -r --arg k "$2" '.[$k] // empty | tostring' "$1" 2>/dev/null; }
+
+# Retain the last removal per pane. A rename keeps a record available even
+# if shutdown interrupts cleanup. Age it from removal, not chat creation.
+archive_record() {
+  local file="$1"
+  [ -f "$file" ] || return 0
+  (umask 077; mkdir -p "$RECENT_DIR") && touch -c "$file" &&
+    mv -f "$file" "$RECENT_DIR/${file##*/}"
+}
+
+expire_recent() {
+  if [ -d "$RECENT_DIR" ]; then
+    find "$RECENT_DIR" -type f -name '*.json' -mmin +10080 -delete
+  fi
+}
+
+# The first prompt after a failed launch can still see a fresh hook record.
+# Disown it so an unrelated successful command cannot erase it later.
+cmd_finish() {
+  local file st="${1:-}" tmp
+  file="$(record_path "${REX_BLOCK:-}")" || return 1
+  [ -f "$file" ] || return 0
+  case "$st" in
+    0|130) archive_record "$file" ;;
+    *)
+      if [ -n "${REX_AGENT_RESTORE_SHELL_TOKEN:-}" ] &&
+         [ "$(record_field "$file" shell_token)" = "$REX_AGENT_RESTORE_SHELL_TOKEN" ]; then
+        tmp="$file.tmp.$$"
+        jq -c '.shell_token = ""' "$file" > "$tmp" && mv -f "$tmp" "$file" ||
+          { rm -f "$tmp"; return 1; }
+      fi
+      case "$st" in
+        129|137|143) ;;
+        *) printf '%s: exit %s. Saved chat kept. Retry with %s resume or discard with %s forget.\n' "$PROG" "$st" "$PROG" "$PROG" >&2 ;;
+      esac
+      ;;
+  esac
+}
+
+# Each restoring shell is an independent process. Reserve a time slot with
+# atomic mkdir, so concurrent starts need neither flock nor a live daemon.
+# A crashed waiter costs one slot and cannot block the next restart.
+wait_for_codex() {
+  local ms="${REX_AGENT_RESTORE_CODEX_INTERVAL_MS:-750}" dir slot delay
+  case "$ms" in
+    0) return 0 ;;
+    ''|0*|*[!0-9]*|??????*) ms=750 ;;
+  esac
+  dir="$STATE_DIR/codex-slots"
+  (umask 077; mkdir -p "$dir") || return 1
+  slot="$(jq -nr --argjson ms "$ms" 'now * 1000 / $ms | floor')" || return 1
+  while ! mkdir "$dir/$ms-$slot" 2>/dev/null; do
+    [ -d "$dir/$ms-$slot" ] || return 1
+    slot=$((slot + 1))
+  done
+  delay="$(jq -nr --argjson at "$((slot * ms))" '[(($at - now * 1000) | ceil), 0] | max')" || return 1
+  if [ "$delay" -gt 0 ]; then
+    debug "codex: waiting ${delay}ms for slot $slot"
+    sleep "$(printf '%d.%03d' "$((delay / 1000))" "$((delay % 1000))")" || return 1
+  fi
+}
 
 # Normalize agent names from other tools (herdr, process names) to ours.
 normalize_agent() {
@@ -516,13 +585,17 @@ cmd_restore_plan() {
   if rex_resumes "$agent"; then
     # Saved before Rex resumed this agent itself; Rex has restarted (or
     # offered to restart) the chat already.
-    rm -f "$file"
+    archive_record "$file"
     return 1
   fi
   cmd="$(resume_command_for "$file")" || return 1
   if [ -n "$agent" ] && ! have "$(agent_program "$agent")"; then
     # The agent isn't installed (or isn't on PATH); don't loop on it.
     return 1
+  fi
+  if [ "$mode" = auto ] && [ "$agent" = codex ]; then
+    wait_for_codex || return 1
+    [ "$(record_field "$file" chat_id)" = "$chat" ] || return 1
   fi
   printf '%s\n' "$mode"
   printf 'resuming %s chat %s in %s\n' "$agent" "${chat:0:8}" "$(tilde "$cwd")"
@@ -541,13 +614,19 @@ cmd_resume_command() {
 
 cmd_list() {
   need_jq
+  local dir="$PANES_DIR"
+  if [ "${1:-}" = --recent ]; then
+    expire_recent
+    dir="$RECENT_DIR"
+    shift
+  fi
   local json=0
   [ "${1:-}" = "--json" ] && json=1
   local f any=0
-  for f in "$PANES_DIR"/*.json; do [ -f "$f" ] && any=1 && break; done
+  for f in "$dir"/*.json; do [ -f "$f" ] && any=1 && break; done
   if [ "$json" = 1 ]; then
     if [ "$any" = 0 ]; then echo '[]'; return; fi
-    jq -s '.' "$PANES_DIR"/*.json
+    jq -s '.' "$dir"/*.json
     return
   fi
   if [ "$any" = 0 ]; then
@@ -555,18 +634,60 @@ cmd_list() {
     return
   fi
   printf '%-10s %-7s %-38s %-20s %s\n' PANE AGENT CHAT UPDATED FOLDER
-  for f in "$PANES_DIR"/*.json; do
+  for f in "$dir"/*.json; do
     jq -r --arg home "$HOME" '[(.block_id | sub("^block:"; "") | .[-8:]), .agent, .chat_id, .updated_at,
       (.cwd | if startswith($home) then "~" + .[($home|length):] else . end)] | @tsv' "$f" 2>/dev/null |
       awk -F'\t' '{ printf "%-10s %-7s %-38s %-20s %s\n", $1, $2, $3, $4, $5 }'
   done
 }
 
+# Recovery only stages records. Never send input or replace a newer chat.
+cmd_recover() {
+  need_jq
+  local target="${1:-${REX_BLOCK:-}}" file dest tmp block count=0 here=""
+  [ $# -le 2 ] || die "too many arguments"
+  [ -n "$target" ] || die "usage: $PROG recover PANE_ID [--here] | --all"
+  expire_recent
+  (umask 077; mkdir -p "$PANES_DIR") || return 1
+  if [ "$target" = --all ]; then
+    [ $# -eq 1 ] || die "--all cannot be combined with --here"
+    set -- "$RECENT_DIR"/*.json
+  else
+    block="$(block_key "$target")" || die "bad pane ID"
+    here="${2:-}"
+    [ -z "$here" ] || [ "$here" = --here ] || die "unknown option: $here"
+    set -- "$RECENT_DIR"/*"$block".json
+    [ $# -eq 1 ] || die "$target matches more than one pane"
+    [ -f "$1" ] || die "no recent chat for $target"
+  fi
+  for file in "$@"; do
+    [ -f "$file" ] || continue
+    dest="$PANES_DIR/${file##*/}"
+    if [ "$here" = --here ]; then
+      dest="$(record_path "${REX_BLOCK:-}")" || die "--here needs a Rex pane"
+    fi
+    if [ -e "$dest" ]; then
+      [ "$target" = --all ] || die "pane already has a saved chat"
+      continue
+    fi
+    tmp="$dest.tmp.$$"
+    jq -ce --arg here "$here" '
+      select(.agent and .block_id and .chat_id) | .shell_token = "" | .agent_pid = 0 |
+      if $here == "--here" then
+        .block_id = env.REX_BLOCK | .rex_session = (env.REX_SESSION // "") | .rex_server = (env.REX_SERVER // "")
+      else . end' "$file" > "$tmp" && ln "$tmp" "$dest" ||
+      { rm -f "$tmp"; die "could not recover ${file##*/}"; }
+    rm -f "$tmp"
+    count=$((count + 1))
+  done
+  say "Recovered $count saved chat(s). Use '$PROG resume' for this pane or '$PROG resume-all' for all saved panes."
+}
+
 cmd_forget() {
   local target="${1:-${REX_BLOCK:-}}"
   [ -n "$target" ] || die "usage: $PROG forget PANE_ID | --all"
   if [ "$target" = "--all" ]; then
-    rm -f "$PANES_DIR"/*.json
+    rm -f "$PANES_DIR"/*.json "$RECENT_DIR"/*.json
     say "Forgot all saved agent chats."
     return
   fi
@@ -625,6 +746,10 @@ pane_status() {
 
 cmd_prune() {
   need_jq
+  expire_recent
+  if [ -d "$STATE_DIR/codex-slots" ]; then
+    find "$STATE_DIR/codex-slots" -type d -name '[0-9]*-[0-9]*' -mtime +0 -empty -delete
+  fi
   have rex || return 0
   local quiet=0
   [ "${1:-}" = "--quiet" ] && quiet=1
@@ -636,7 +761,7 @@ cmd_prune() {
     server="$(record_field "$f" rex_server)"
     st="$(pane_status "$server" "$session" "$block")"
     if [ "$st" = gone ] || { [ "$st" = orphan ] && [ -n "$(find "$f" -mtime +30 2>/dev/null)" ]; }; then
-      rm -f "$f"
+      archive_record "$f" || continue
       removed=$((removed + 1))
     fi
   done
@@ -649,6 +774,11 @@ resume_one() {
   session="$(record_field "$f" rex_session)"
   server="$(record_field "$f" rex_server)"
   st="$(pane_status "$server" "$session" "$block")"
+  if [ "$st" = shell ] && [ "${2:-}" = bulk ] && [ "$(record_field "$f" agent)" = codex ]; then
+    wait_for_codex || return 1
+    # A user may have started a program while this pane was queued.
+    st="$(pane_status "$server" "$session" "$block")"
+  fi
   case "$st" in
     shell)
       cmd="$(resume_command_for "$f")" || return 1
@@ -661,7 +791,7 @@ resume_one() {
       ;;
     agent) say "skipped ${block#block:}: an agent is already running there" ;;
     busy) say "skipped ${block#block:}: another program is running there" ;;
-    gone) rm -f "$f"; say "removed ${block#block:}: the pane no longer exists" ;;
+    gone) archive_record "$f" && say "removed ${block#block:}: the pane no longer exists" ;;
     orphan) say "skipped ${block#block:}: its session isn't on this Rex server" ;;
     *) say "skipped ${block#block:}: couldn't reach its Rex server" ;;
   esac
@@ -701,7 +831,7 @@ cmd_resume_all() {
       s="$(record_field "$f" rex_session)"
       [ "$s" = "$session" ] || continue
     fi
-    resume_one "$f"
+    resume_one "$f" bulk
     n=$((n + 1))
   done
   [ "$n" -gt 0 ] || say "No saved agent chats to resume."
@@ -951,7 +1081,7 @@ import_workspace() {
     | map(tostring | gsub("[\u001f\n]"; " ")) | join("\u001f")')"
 
   # Resume command per pane (empty for plain shells), grouped by tab.
-  local cmds_json='[]' t agent chat cwd cmd cur=-1 tabcmds='[]' agents_list=""
+  local cmds_json t agent chat cwd cmd
   local ntabs
   ntabs="$(printf '%s' "$ws" | jq '.tabs | length')"
   cmds_json="$(jq -n --argjson n "$ntabs" '[range($n) | []]')"
@@ -1697,6 +1827,9 @@ Usage:
       agents: $KNOWN_AGENTS
   $PROG uninstall [--dry-run]
   $PROG list [--json]           show saved chats
+  $PROG recent [--json]         show the last automatic removal per pane (7 days)
+  $PROG recover PANE_ID [--here] | --all
+                                restore missing records without running commands
   $PROG resume [PANE_ID]        resume the saved chat in a pane (default: this pane)
   $PROG resume-all [--session S]  resume every saved chat whose pane is at a shell prompt
   $PROG capture [--dry-run]     save the chats of agents running right now
@@ -1709,6 +1842,7 @@ Usage:
 
 Used by the integrations:
   $PROG hook AGENT              agent SessionStart hook (reads the event on stdin)
+  $PROG finish STATUS           handle an agent exit
   $PROG restore-plan [PANE_ID]  what the shell integration runs in a restored pane
   $PROG resume-command [PANE_ID]
   $PROG shell-init $SHELL_CHOICES
@@ -1721,6 +1855,7 @@ Settings (environment or $CONFIG_FILE):
   REX_AGENT_RESTORE_REX_RESUMES="claude"   agents left to Rex's own resume where
                                            Rex has it (empty: resume them here too)
   REX_AGENT_RESTORE_DISABLE=1              stop saving chats
+  REX_AGENT_RESTORE_CODEX_INTERVAL_MS=750  space out Codex starts (0 disables)
   REX_AGENT_RESTORE_DEBUG=1               log hook decisions to $STATE_DIR/debug.log
 EOF
 }
@@ -1730,6 +1865,7 @@ main() {
   [ $# -gt 0 ] && shift
   case "$cmd" in
     hook) cmd_hook "$@" ;;
+    finish) cmd_finish "$@" ;;
     _agent-of) is_agent_name "$*" || true ;;
     restore-plan) cmd_restore_plan "$@" ;;
     resume-command) cmd_resume_command "$@" ;;
@@ -1738,6 +1874,8 @@ main() {
     capture) cmd_capture "$@" ;;
     import-herdr) cmd_import_herdr "$@" ;;
     list|ls) cmd_list "$@" ;;
+    recent) cmd_list --recent "$@" ;;
+    recover) cmd_recover "$@" ;;
     forget) cmd_forget "$@" ;;
     prune) cmd_prune "$@" ;;
     install|setup) cmd_install "$@" ;;

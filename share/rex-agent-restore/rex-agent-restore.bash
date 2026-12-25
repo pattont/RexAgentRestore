@@ -20,13 +20,8 @@ else
   _rex_agent_restore_nested=0
   export _REX_AGENT_RESTORE_OWNER=$REX_BLOCK
 fi
-export REX_AGENT_RESTORE_SHELL_TOKEN="$$-$RANDOM$RANDOM-$(date +%s)"
-
-# Killed by a hang-up (Rex shut down), SIGTERM or SIGKILL (the Mac logging out
-# or restarting) rather than quit: keep the chat. See rex-agent-restore.zsh.
-_rex_agent_restore_killed() {
-  (( $1 == 129 || $1 == 137 || $1 == 143 ))
-}
+export REX_AGENT_RESTORE_SHELL_TOKEN
+REX_AGENT_RESTORE_SHELL_TOKEN="$$-$RANDOM$RANDOM-$(date +%s)"
 
 _rex_agent_restore_run() {
   local plan mode desc cmd st
@@ -49,7 +44,7 @@ _rex_agent_restore_run() {
   history -s -- "$cmd"
   eval "$cmd"
   st=$?
-  _rex_agent_restore_killed $st || command rm -f -- "$_rex_agent_restore_file"
+  "$_rex_agent_restore_bin" finish "$st"
   return 0
 }
 
@@ -59,7 +54,7 @@ _rex_agent_restore_prompt() {
     local body
     body=$(<"$_rex_agent_restore_file")
     if [[ -n $REX_AGENT_RESTORE_SHELL_TOKEN && $body == *"\"shell_token\":\"$REX_AGENT_RESTORE_SHELL_TOKEN\""* ]]; then
-      _rex_agent_restore_killed $st || command rm -f -- "$_rex_agent_restore_file"
+      "$_rex_agent_restore_bin" finish "$st"
     elif (( _rex_agent_restore_first && ! _rex_agent_restore_nested )); then
       _rex_agent_restore_first=0
       _rex_agent_restore_run

@@ -22,7 +22,7 @@ function M.setup(opts)
     for _, a in ipairs(args) do
       argv[#argv + 1] = a
     end
-    local r, err = rex.exec(argv, { timeout = 25 })
+    local r, err = rex.exec(argv, { timeout = args[1] == "resume-all" and 300 or 25 })
     if r == nil then
       error(err, 0)
     end

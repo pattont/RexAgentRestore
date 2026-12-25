@@ -33,7 +33,8 @@ start_server() {
   # tests. Otherwise an agent running the tests would look like the parent of
   # every fake agent, and the hook would rightly ignore them as nested.
   ( env -u REX_SERVER -u REX_SESSION -u REX_BLOCK -u REX_CLIENT -u _REX_AGENT_RESTORE_OWNER \
-    -u REX_AGENT_RESTORE_SHELL_TOKEN -u _REX_AGENT_RESTORE_STOP_PID \
+    -u REX_AGENT_RESTORE_SHELL_TOKEN -u _REX_AGENT_RESTORE_STOP_PID -u CODEX_THREAD_ID \
+    REX_AGENT_RESTORE_REX_RESUMES="" \
     ZDOTDIR="$D/zdot" REX_AGENT_RESTORE_DEBUG=1 REX_SERVER="$SOCK" \
     REX_AGENT_RESTORE_STATE_DIR="$D/state" \
     REX_AGENT_RESTORE_CONFIG="$D/config" \
@@ -72,7 +73,7 @@ trap cleanup EXIT
 wait_for() {
   local secs="$1" i
   shift
-  for i in $(seq 1 $((secs * 10))); do
+  for ((i=0; i<secs*10; i++)); do
     "$@" >/dev/null 2>&1 && return 0
     sleep 0.1
   done
@@ -97,7 +98,17 @@ ln -sf /bin/bash "$D/agents/codex"
 cat > "$D/fake-agent.sh" <<'EOF'
 name=$1; shift
 case "$name:${1:-}" in
-  claude:--resume|codex:resume) id=$2; echo "$name resumed $id" >> "$RAR_LOG" ;;
+  codex:resume)
+    if [ -e "$RAR_D/fail-resume" ]; then
+      echo "codex failed $2" >> "$RAR_LOG"
+      exit 1
+    fi
+    echo "codex resumed $2" >> "$RAR_LOG"
+    echo "FAKE codex READY $2"
+    # A resumed Codex can reach the TUI without firing SessionStart.
+    IFS= read -r line
+    exit 0 ;;
+  claude:--resume) id=$2; echo "$name resumed $id" >> "$RAR_LOG" ;;
   *) id="$name-$RANDOM$RANDOM"; echo "$name started $id" >> "$RAR_LOG" ;;
 esac
 printf '{"hook_event_name":"SessionStart","session_id":"%s","cwd":"%s","source":"startup"}' "$id" "$PWD" |
@@ -140,6 +151,7 @@ check "Rex loaded the plugin actions" 'R actions 2>/dev/null | grep -q agent_res
 # 1. A chat that's quit normally is forgotten.
 R send -s "$SID" -b "$B1" 'claude'$'\r'
 check "agent starts and saves its chat" 'wait_for 10 test -s "$(rec "$B1")"' "$(date -u +%T) $(R capture -s "$SID" -b "$B1" --trim --unwrap | tail -4)"
+# These IDs are referenced in expressions evaluated by check below.
 first="$(chat_id "$B1")"
 R send -s "$SID" -b "$B1" $'\r'
 check "quitting the agent forgets the chat" 'wait_for 5 test ! -e "$(rec "$B1")"'
@@ -154,7 +166,9 @@ wait_for 5 at_prompt "$B1"
 sleep 0.5
 check "an agent killed by SIGTERM keeps its chat" 'test -s "$(rec "$B1")"'
 R send -s "$SID" -b "$B1" 'true'$'\r'
-check "but the next command in that pane forgets it" 'wait_for 5 test ! -e "$(rec "$B1")"'
+wait_for 5 at_prompt "$B1"
+check "a later prompt keeps the interrupted chat" 'test -s "$(rec "$B1")"'
+REX_AGENT_RESTORE_STATE_DIR="$D/state" "$BIN" forget "$B1" >/dev/null
 
 # 2. A chat cut off by a server restart comes back.
 R send -s "$SID" -b "$B1" 'claude'$'\r'
@@ -168,6 +182,13 @@ c2="$(chat_id "$B2")"
 
 stop_server
 check "saved chats survive the server stopping" '[ -s "$(rec "$B1")" ] && [ -s "$(rec "$B2")" ]'
+touch "$D/fail-resume"
+start_server
+check "Codex startup failure returns to a prompt" 'wait_for 15 log_has "codex failed $c2" && wait_for 5 screen_has "$B2" "Saved chat kept"'
+R send -s "$SID" -b "$B2" 'echo still-here'$'\r'
+check "later shell commands preserve the failed resume" 'wait_for 5 screen_has "$B2" still-here && [ "$(chat_id "$B2")" = "$c2" ]'
+stop_server
+rm -f "$D/fail-resume"
 start_server
 check "claude chat resumes after restart" 'wait_for 15 log_has "claude resumed $c1"' "$(cat "$LOG")"
 check "codex chat resumes after restart" 'wait_for 15 log_has "codex resumed $c2"' "$(cat "$LOG")"
@@ -203,7 +224,7 @@ start_server
 wait_for 10 screen_has "$B1" "rar%"
 sleep 1
 check "off mode doesn't resume" '! log_has "claude resumed $c4" && [ -e "$(rec "$B1")" ]'
-out="$(R do agent_restore_resume_all --json 2>&1)"
+out="$(R "do" agent_restore_resume_all --json 2>&1)"
 check "the Rex action resumes it" 'wait_for 5 log_has "claude resumed $c4"' "$out"
 R send -s "$SID" -b "$B1" $'\r'
 check "and it's forgotten after quitting" 'wait_for 5 test ! -e "$(rec "$B1")"'
@@ -213,10 +234,11 @@ rm -f "$D/config"
 wait_for 5 at_prompt "$B2"
 R send -s "$SID" -b "$B2" 'codex'$'\r'
 wait_for 5 test -s "$(rec "$B2")"
+closed_chat="$(chat_id "$B2")"
 R block close -s "$SID" "$B2" >/dev/null 2>&1
 sleep 0.5
 out="$(REX_AGENT_RESTORE_STATE_DIR="$D/state" "$BIN" prune 2>&1)"
-check "prune forgets chats for closed panes" '[ ! -e "$(rec "$B2")" ]'
+check "prune archives chats for closed panes" '[ ! -e "$(rec "$B2")" ] && grep -qF "$closed_chat" "$D/state/recent/${B2#block:}.json"' "$out $(cat "$(rec "$B2")" 2>/dev/null)"
 
 # 6. Importing herdr workspaces.
 mkdir -p "$D/herdr-proj"
@@ -253,6 +275,10 @@ stop_server
 start_server
 check "imported chats come back after a restart" 'wait_for 15 log_has "claude resumed h-claude-1" && wait_for 15 log_has "codex resumed h-codex-1"' "$(cat "$LOG")"
 
+# Fail on missing fixture IDs even if an empty substring matched a log.
+for fixture in "$first" "$c1" "$c2" "$c3" "$c4" "$closed_chat" "$HS"; do
+  [ -n "$fixture" ] || bad "missing fixture ID"
+done
 echo
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
