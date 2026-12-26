@@ -1,8 +1,8 @@
 class RexAgentRestore < Formula
   desc "Resume coding agent chats (Codex, OpenCode, Gemini CLI, ...) after Rex restarts"
   homepage "https://github.com/pattont/RexAgentRestore"
-  url "https://github.com/pattont/RexAgentRestore/archive/refs/tags/v0.2.8.tar.gz"
-  sha256 "c30f353eb679ff33f9543b73c1d6867e546fe918b8412cd36ac765bcba5f1286"
+  url "https://github.com/pattont/RexAgentRestore/archive/refs/tags/v0.3.0.tar.gz"
+  sha256 "1123f67e552aa2e3e8854f3263d8c995d90745db3a20704e0952ed173510e9ac"
   license "MIT"
   head "https://github.com/pattont/RexAgentRestore.git", branch: "main"
 
