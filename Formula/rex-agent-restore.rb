@@ -21,8 +21,8 @@ class RexAgentRestore < Formula
       It finds the coding agents you have (Claude Code, Codex, OpenCode, Gemini
       CLI, Cursor Agent, and more), adds a hook or plugin to each, a line to
       your shell's startup file, and palette actions to Rex. Files are backed
-      up first. Where Rex resumes Claude Code itself (Program Resume), Claude
-      Code is left to Rex.
+      up first. Check which panes Rex can resume natively with:
+        rex-agent-restore audit
 
       Using Codex? Run /hooks in Codex once and approve "Rex Agent Restore".
       Before your first Rex restart, save the chats already open:

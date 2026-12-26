@@ -4,8 +4,8 @@
 # How it works:
 #   1. Each agent (Codex, OpenCode, Gemini CLI, and more) runs
 #      `rex-agent-restore hook` when a chat starts. The hook saves the chat ID
-#      for the Rex pane it runs in. Where Rex has Program Resume (OSC 7577),
-#      Claude Code is left to Rex; see rex_resumes.
+#      for the Rex pane it runs in. A trusted, chosen Rex resume job
+#      takes precedence. Keep a recovery copy in that case.
 #   2. Your shell archives the record on a clean exit. A failed launch or
 #      an interrupted session keeps its active record for the next restart.
 #   3. When Rex restores a pane, the new shell finds the record for its pane
@@ -15,7 +15,7 @@
 
 set -u
 
-VERSION="0.2.8"
+VERSION="0.3.0"
 
 # Rex runs actions with a minimal PATH; make sure the usual places are on it.
 PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin"
@@ -273,6 +273,17 @@ write_record() {
 
 # ------------------------------------------------------------------- hook
 
+# Attached Codex chats can send SessionStart on compaction with the same
+# PID, source type and directory as the parent and no agent_id. Older
+# databases lack the parent column, so only skip confirmed children.
+codex_attached() {
+  local db
+  [[ "$1" =~ ^[0-9a-fA-F-]{36}$ ]] && have sqlite3 || return 1
+  db="$(ls -t "${CODEX_HOME:-$HOME/.codex}"/state_*.sqlite 2>/dev/null | head -1)"
+  [ -n "$db" ] && [ "$(sqlite3 -readonly "$db" "select 1 from threads
+    where id = '$1' and coalesce(attached_thread_parent_id, '') != ''" 2>/dev/null)" = 1 ]
+}
+
 cmd_hook() {
   local hint
   hint="$(normalize_agent "${1:-}")"
@@ -354,14 +365,6 @@ EOF
   fi
   [ "$background" = true ] && return 0
 
-  if rex_resumes "$agent"; then
-    # Rex resumes this chat itself. Drop what this pane had saved before, so
-    # the shell doesn't start an older chat when you quit this one.
-    record_path "$REX_BLOCK" >/dev/null 2>&1 && archive_record "$(record_path "$REX_BLOCK")"
-    debug "skip: Rex resumes $agent itself"
-    return 0
-  fi
-
   case "$agent" in
     grok) [ -n "${GROK_SESSION_ID:-}" ] && sid="$GROK_SESSION_ID" ;;
     gemini) [ -n "$sid" ] || sid="${GEMINI_SESSION_ID:-}"; [ -n "$cwd" ] || cwd="${GEMINI_CWD:-}" ;;
@@ -370,6 +373,10 @@ EOF
       # this hook belongs to a chat started from inside another Codex chat.
       if [ -n "${CODEX_THREAD_ID:-}" ] && [ -n "$sid" ] && [ "$CODEX_THREAD_ID" != "$sid" ]; then
         debug "skip: codex thread mismatch"
+        return 0
+      fi
+      if [ "$source" != resume ] && codex_attached "$sid"; then
+        debug "skip: attached Codex chat"
         return 0
       fi
       ;;
@@ -394,7 +401,13 @@ EOF
   fi
   write_record "$REX_BLOCK" "$session" "${REX_SERVER:-}" "$agent" "$sid" "$cwd" \
     "$source" "${REX_AGENT_RESTORE_SHELL_TOKEN:-}" "${agent_pid:-0}" || return 0
-  debug "recorded $agent $sid for $REX_BLOCK (source=$source)"
+  if rex_resumes "$agent" "$REX_BLOCK" "${REX_SERVER:-}" &&
+     [ "$(record_field "$(record_path "$REX_BLOCK")" chat_id)" = "$sid" ]; then
+    archive_record "$(record_path "$REX_BLOCK")"
+    debug "backup only: Rex resumes $agent for $REX_BLOCK"
+  else
+    debug "recorded $agent $sid for $REX_BLOCK (source=$source)"
+  fi
 
   maybe_prune_in_background
   return 0
@@ -494,15 +507,49 @@ normalize_agent() {
   esac
 }
 
-# Does Rex resume AGENT's chats by itself in this terminal? Rex's Program
-# Resume restarts a program that reported its resume command (OSC 7577), and
-# Claude Code reports one. Saving those chats too would resume them twice:
-# once by Rex, and again by the shell when you quit the agent Rex restarted.
-# Rex sets OSC7577_TOKEN only in terminals that support Program Resume, so
-# older Rex versions keep using our own resume. Call after load_config.
+# Only keep diagnostic fields. Rex warns that arguments and environment
+# variables can contain secrets. Chosen and trusted are independent flags.
+native_status() {
+  local server="$1" block="$2" summary saved="${3:-/dev/null}"
+  [ -f "$saved" ] || saved=/dev/null
+  summary="$(rexs "$server" --timeout 2s block call -b "$block" program_resume_records 2>/dev/null |
+    jq -ce --rawfile saved "$saved" '
+      if (.records | type) != "array" then empty else
+        [.records[] | select(.chosen == true)] as $chosen |
+        ($chosen[0] // {}) as $r |
+        (try ($saved | fromjson | .chat_id) catch null) as $id |
+        {program: ($r.program // ""), reason: ($r.untrusted_reason // ""),
+         absolute: (($r.command[0] // "") | startswith("/")),
+         matches: (if $id and ($chosen | length) == 1 and
+                       (($r.program == "codex" and $r.command[1] == "resume") or
+                        ($r.program == "claude" and $r.command[1] == "--resume")) and
+                       (($r.command[2] // "") | test("^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$"))
+                   then $id == $r.command[2] else null end),
+         state: (if (.records | length) == 0 then "none"
+                 elif ($chosen | length) != 1 then "unselected"
+                 elif $r.trusted == true and ($r.program | type) == "string" and $r.program != "" then "trusted"
+                 else "untrusted" end)}
+      end' 2>/dev/null)" || summary='{"state":"unavailable","program":"","reason":"","absolute":false}'
+  printf '%s\n' "$summary"
+}
+
+# An explicit opt-in list remains available for older servers. Never
+# infer support from the token alone or override a rejection.
+native_decision() {
+  local agent="$1" summary="$2" state program
+  state="$(jq -r .state <<< "$summary")"
+  case "$state" in
+    trusted)
+      program="$(jq -r .program <<< "$summary")"
+      [ "$(normalize_agent "$program")" = "$(normalize_agent "$agent")" ] ;;
+    none|unavailable)
+      [ -n "${OSC7577_TOKEN:-}" ] && word_in "$agent" "${REX_AGENT_RESTORE_REX_RESUMES:-}" ;;
+    *) return 1 ;;
+  esac
+}
+
 rex_resumes() {
-  [ -n "${OSC7577_TOKEN:-}" ] || return 1
-  word_in "$(normalize_agent "$1")" "${REX_AGENT_RESTORE_REX_RESUMES-claude}"
+  native_decision "$1" "$(native_status "$3" "$2")"
 }
 
 # Print the resume command for AGENT and CHAT_ID, shell-quoted.
@@ -582,10 +629,12 @@ cmd_restore_plan() {
   agent="$(record_field "$file" agent)"
   chat="$(record_field "$file" chat_id)"
   cwd="$(record_field "$file" cwd)"
-  if rex_resumes "$agent"; then
-    # Saved before Rex resumed this agent itself; Rex has restarted (or
-    # offered to restart) the chat already.
+  # Rex 1.0.1 runs shell prompt hooks before starting its queued job.
+  # At this point the new process cannot have reported yet.
+  if [ "${_REX_AGENT_RESTORE_NATIVE_JOB:-}" = 1 ] ||
+     rex_resumes "$agent" "$block" "${REX_SERVER:-}"; then
     archive_record "$file"
+    debug "backup only: Rex owns restart for $block"
     return 1
   fi
   cmd="$(resume_command_for "$file")" || return 1
@@ -596,6 +645,10 @@ cmd_restore_plan() {
   if [ "$mode" = auto ] && [ "$agent" = codex ]; then
     wait_for_codex || return 1
     [ "$(record_field "$file" chat_id)" = "$chat" ] || return 1
+    if rex_resumes "$agent" "$block" "${REX_SERVER:-}"; then
+      archive_record "$file"
+      return 1
+    fi
   fi
   printf '%s\n' "$mode"
   printf 'resuming %s chat %s in %s\n' "$agent" "${chat:0:8}" "$(tilde "$cwd")"
@@ -781,6 +834,10 @@ resume_one() {
   fi
   case "$st" in
     shell)
+      if rex_resumes "$(record_field "$f" agent)" "$block" "$server"; then
+        say "skipped ${block#block:}: Rex owns resume"
+        return 0
+      fi
       cmd="$(resume_command_for "$f")" || return 1
       if [ -n "$session" ]; then
         rexs "$server" send -s "$session" -b "$block" "$cmd"$'\r' >/dev/null || return 1
@@ -871,7 +928,7 @@ discover_chat_id() {
       start="$(LC_ALL=C date -j -f '%a %b %d %T %Y' "$(LC_ALL=C ps -o lstart= -p "$pid" | sed 's/  */ /g; s/^ //')" +%s 2>/dev/null)" || return 1
       id="$(sqlite3 "file:$db?mode=ro" "select id from threads where cwd = '$(printf '%s' "$cwd" | sed "s/'/''/g")'
         and archived = 0 and source not like '%subagent%' and created_at >= $((start - 5))" 2>/dev/null)"
-      [ "$(printf '%s\n' "$id" | grep -c .)" = 1 ] && printf '%s\n' "$id"
+      [ "$(printf '%s\n' "$id" | grep -c .)" = 1 ] && ! codex_attached "$id" && printf '%s\n' "$id"
       ;;
     omp)
       # oh-my-pi keeps the chat's JSONL open for writing while it runs, so
@@ -925,6 +982,69 @@ list_panes() {
   done
 }
 
+# Read-only inventory. No resume commands, chat IDs or terminal contents.
+cmd_audit() {
+  need_jq
+  have rex || die "rex is not on PATH"
+  load_config
+  local server="${REX_SERVER:-}" json=0 sessions session label blocks block file
+  local report agent active backup owner name program state
+  case "${1:-}" in --json) json=1 ;; '') ;; *) die "usage: $PROG audit [--json]" ;; esac
+  sessions="$(rexs "$server" ls --json)" || die "cannot list Rex sessions"
+  jq -e '.sessions | type == "array"' <<< "$sessions" >/dev/null || die "invalid session list"
+  local rows="" row
+  while read -r session; do
+    [ -n "$session" ] || continue
+    label="$(jq -r --arg s "$session" '.sessions[] | select(.session_id==$s) | .label // .session_id' <<< "$sessions")"
+    blocks="$(rexs "$server" block ls -s "$session" --json)" || die "cannot inspect $session"
+    while read -r block; do
+      [ -n "$block" ] || continue
+      file="$(record_path "$block")" || continue
+      active=false; backup=false; agent=""
+      if [ -f "$file" ]; then
+        agent="$(record_field "$file" agent)"
+        [ -n "$agent" ] && [ -n "$(record_field "$file" chat_id)" ] && active=true
+      fi
+      if [ -n "$(find "$RECENT_DIR/${file##*/}" -mmin -10081 -print 2>/dev/null)" ]; then backup=true; fi
+      report="$(native_status "$server" "$block" "$file")"
+      program="$(jq -r .program <<< "$report")"
+      state="$(jq -r .state <<< "$report")"
+      if [ -n "$program" ]; then
+        if [ "$active" = true ] && [ "$(normalize_agent "$program")" != "$(normalize_agent "$agent")" ]; then
+          report="$(jq -c '.matches = false' <<< "$report")"
+        fi
+        agent="$(normalize_agent "$program")"
+      elif [ -z "$agent" ]; then
+        name="$(rexs "$server" --timeout 2s block call -b "$block" process 2>/dev/null |
+          jq -r '.foreground | .name // .argv0 // empty' 2>/dev/null)"
+        agent="$(is_agent_name "$name")"
+      fi
+      if native_decision "$agent" "$report"; then
+        if [ "$state" = trusted ]; then owner=rex; else owner=override; fi
+      elif [ "$active" = true ] && jq -e '.matches == false' <<< "$report" >/dev/null; then owner=mismatch
+      elif [ "$active" = true ]; then owner=restore
+      elif [ -n "$agent" ]; then owner=uncovered
+      else owner=none
+      fi
+      row="$(jq -cn --arg session "$session" --arg label "$label" --arg b "$block" --arg a "$agent" \
+        --arg owner "$owner" --argjson r "$report" --argjson active "$active" --argjson backup "$backup" \
+        '{session_id:$session, session:$label, block_id:$b, agent:$a, owner:$owner,
+          native:$r.state, reason:$r.reason, absolute_path:$r.absolute, saved:$active,
+          matches:$r.matches, backup:$backup}')" || return 1
+      rows="$rows$row"$'\n'
+    done < <(jq -r '.blocks[]? | select(.creator_name == null or .creator_name == "com.superlogical.terminal") | .block_id' <<< "$blocks")
+  done < <(jq -r '.sessions[].session_id' <<< "$sessions")
+  if [ "$json" = 1 ]; then
+    jq -s . <<< "$rows"
+  else
+    printf '%-20s %-9s %-13s %-11s %-12s %-6s %-6s %s\n' SESSION PANE AGENT OWNER NATIVE SAVED BACKUP REASON
+    jq -r '[.session, (.block_id[-8:]), (if .agent=="" then "-" else .agent end), .owner, .native,
+      (if .saved then "yes" else "no" end), (if .backup then "yes" else "no" end),
+      (.reason + (if .reason=="no_rule" and .absolute_path then " (absolute path)" else "" end))] | @tsv' <<< "$rows" |
+      awk -F'\t' '{printf "%-20s %-9s %-13s %-11s %-12s %-6s %-6s %s\n",$1,$2,$3,$4,$5,$6,$7,$8}'
+  fi
+}
+
 cmd_capture() {
   need_jq
   have rex || die "rex is not on PATH"
@@ -949,7 +1069,8 @@ cmd_capture() {
     agent="$(is_agent_name "$name" || is_agent_name "$argv0")" || continue
     n=$((n + 1))
     f="$(record_path "$block")"
-    if rex_resumes "$agent"; then
+    if rex_resumes "$agent" "$block" "$server"; then
+      if [ "$dry" = 0 ] && [ -f "$f" ]; then archive_record "$f"; fi
       say "left to Rex:   ${block#block:} ($agent): Rex resumes it itself"
       continue
     fi
@@ -1790,9 +1911,8 @@ cmd_doctor() {
   if [ -n "${REX_BLOCK:-}" ]; then note "pane:     $REX_BLOCK"; else note "pane:     not inside Rex"; fi
   if [ -n "${REX_AGENT_RESTORE_SHELL_TOKEN:-}" ]; then note "shell:    integration loaded"; else note "shell:    integration NOT loaded in this shell"; fi
   load_config
-  if [ -n "${OSC7577_TOKEN:-}" ] && [ -n "${REX_AGENT_RESTORE_REX_RESUMES-claude}" ]; then
-    note "left to Rex: ${REX_AGENT_RESTORE_REX_RESUMES-claude} (Rex resumes these itself)"
-  fi
+  note "resume:   automatic per pane (run '$PROG audit' for live decisions)"
+  [ -z "${REX_AGENT_RESTORE_REX_RESUMES:-}" ] || note "manual fallback list: $REX_AGENT_RESTORE_REX_RESUMES"
   for a in $KNOWN_AGENTS; do
     case "$(agent_status "$a")" in
       installed)
@@ -1827,6 +1947,7 @@ Usage:
       agents: $KNOWN_AGENTS
   $PROG uninstall [--dry-run]
   $PROG list [--json]           show saved chats
+  $PROG audit [--json]          inspect native trust and restore coverage per pane
   $PROG recent [--json]         show the last automatic removal per pane (7 days)
   $PROG recover PANE_ID [--here] | --all
                                 restore missing records without running commands
@@ -1852,8 +1973,8 @@ Settings (environment or $CONFIG_FILE):
                                            command for you to run, or do nothing
   REX_AGENT_RESTORE_<AGENT>_ARGS="..."     extra arguments when resuming that agent,
                                            e.g. REX_AGENT_RESTORE_CLAUDE_ARGS
-  REX_AGENT_RESTORE_REX_RESUMES="claude"   agents left to Rex's own resume where
-                                           Rex has it (empty: resume them here too)
+  REX_AGENT_RESTORE_REX_RESUMES=""         extra agents left to Rex when its
+                                           token exists but no report is available
   REX_AGENT_RESTORE_DISABLE=1              stop saving chats
   REX_AGENT_RESTORE_CODEX_INTERVAL_MS=750  space out Codex starts (0 disables)
   REX_AGENT_RESTORE_DEBUG=1               log hook decisions to $STATE_DIR/debug.log
@@ -1872,6 +1993,7 @@ main() {
     resume) cmd_resume "$@" ;;
     resume-all) cmd_resume_all "$@" ;;
     capture) cmd_capture "$@" ;;
+    audit) cmd_audit "$@" ;;
     import-herdr) cmd_import_herdr "$@" ;;
     list|ls) cmd_list "$@" ;;
     recent) cmd_list --recent "$@" ;;

@@ -25,6 +25,11 @@ REX_AGENT_RESTORE_SHELL_TOKEN="$$-$RANDOM$RANDOM-$(date +%s)"
 
 _rex_agent_restore_run() {
   local plan mode desc cmd st
+  # Rex can queue a native job before the first live report exists.
+  local -x _REX_AGENT_RESTORE_NATIVE_JOB=0
+  if [[ -n ${rex_argv[*]-} && -n ${rex_fallback_job+x} ]]; then
+    _REX_AGENT_RESTORE_NATIVE_JOB=1
+  fi
   plan=$("$_rex_agent_restore_bin" restore-plan 2>/dev/null) || return 0
   mode=$(printf '%s\n' "$plan" | sed -n 1p)
   desc=$(printf '%s\n' "$plan" | sed -n 2p)

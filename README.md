@@ -7,21 +7,13 @@
 </p>
 
 > [!IMPORTANT]
-> ## Works alongside Rex's built-in resume, never against it
+> ## Check which program will restore each chat
 >
-> Rex now resumes programs on its own with
-> **[Program Resume](https://www.superlogical.com/rex/docs/build/program-resume)**
-> (OSC 7577). Today, **Claude Code is the only agent it brings back out of
-> the box.**
->
-> **Rex Agent Restore does not interfere with that.** Wherever Rex's Program
-> Resume is available, Claude Code is left entirely to Rex: this tool doesn't
-> save its chats, doesn't resume them, and doesn't touch what Rex restores.
->
-> **What it adds is everything around it:** the same "your chat comes back
-> after a restart" for the other 16 coding agents that Rex doesn't resume yet
-> (Codex, OpenCode, Gemini CLI, Cursor Agent, and more), and for Claude Code on
-> older Rex versions that don't have Program Resume.
+> Run `rex-agent-restore audit` to see the decision for each terminal pane.
+> Rex Agent Restore defers to a matching, chosen and trusted
+> [Program Resume](https://www.superlogical.com/rex/docs/features/session-restore)
+> record. If Rex rejects the report or the agent never sends one, the
+> shell integration can restore the saved chat.
 
 <p align="center">
   <picture>
@@ -31,9 +23,8 @@
 </p>
 
 [Rex](https://www.superlogical.com/rex) restores your sessions, tabs, panes
-and their folders after its server restarts. Out of the box it brings back
-Claude Code too, but for every other coding agent the pane gets a fresh shell,
-and the chat that was running there is gone.
+and their folders after its server restarts. Whether Rex can also restart
+a program depends on what it reports and the rules on that particular server.
 
 <p align="center">
   <picture>
@@ -42,10 +33,8 @@ and the chat that was running there is gone.
   </picture>
 </p>
 
-Rex Agent Restore puts it back. Each pane resumes the same chat, in the same
-folder, as if Rex had never stopped. It works with 17 coding agents (Claude
-Code only where Rex can't resume it itself), and nothing runs in the
-background.
+Rex Agent Restore brings back chats in their original panes and folders
+for 17 coding agents. It uses shell and agent hooks without a background service.
 
 > Rex Agent Restore is an independent, community project. It is not made by,
 > affiliated with, or endorsed by Superlogical (the makers of Rex) or herdr.
@@ -96,35 +85,29 @@ it back. Running it again skips workspaces it has already imported.
 
 ## Supported agents
 
-| Agent | Rex Program Resume | Tested | How it hooks in | Resumes with |
-| --- | --- | --- | --- | --- |
-| Claude Code | ✅ built in: Rex resumes it, this tool steps aside | ✅ real test | `SessionStart` hook | `claude --resume <id>` |
-| OpenCode 2.x | ➖ not yet: this tool resumes it | ✅ real test | TUI plugin | `opencode --session <id>` |
-| Codex | ➖ not yet: this tool resumes it | 🧪 beta | `SessionStart` hook (approve once in `/hooks`) | `codex resume <id>` |
-| Grok Build | ➖ not yet: this tool resumes it | 🧪 beta | `SessionStart` hook | `grok --resume <id>` |
-| Gemini CLI | ➖ not yet: this tool resumes it | 🧪 beta | `SessionStart` hook | `gemini --resume <id>` |
-| GitHub Copilot CLI | ➖ not yet: this tool resumes it | 🧪 beta | `SessionStart` hook | `copilot --resume=<id>` |
-| Cursor Agent | ➖ not yet: this tool resumes it | 🧪 beta | `sessionStart` hook | `cursor-agent --resume <id>` |
-| Factory Droid | ➖ not yet: this tool resumes it | 🧪 beta | `SessionStart` hook | `droid --resume <id>` |
-| Antigravity CLI | ➖ not yet: this tool resumes it | 🧪 beta | `SessionStart` and `PreInvocation` hooks | `agy --conversation <id>` |
-| Devin CLI | ➖ not yet: this tool resumes it | 🧪 beta | `SessionStart` hook | `devin --resume <id>` |
-| Kimi Code | ➖ not yet: this tool resumes it | 🧪 beta | `SessionStart` hook | `kimi --session <id>` |
-| Qoder CLI | ➖ not yet: this tool resumes it | 🧪 beta | `SessionStart` hook | `qoder --resume <id>` |
-| Qwen Code | ➖ not yet: this tool resumes it | 🧪 beta | `SessionStart` hook | `qwen --resume <id>` |
-| Letta Code | ➖ not yet: this tool resumes it | 🧪 beta | `SessionStart` hook | `letta --conversation <id>` |
-| pi | ➖ not yet: this tool resumes it | 🧪 beta | extension | `pi --session <file>` |
-| oh-my-pi | ➖ not yet: this tool resumes it | 🧪 beta | extension | `omp --resume=<file>` |
-| Kilo Code CLI | ➖ not yet: this tool resumes it | 🧪 beta | plugin | `kilo --session <id>` |
+The table shows the fallback commands. The same agent can use native
+resume in one pane and require the fallback in another.
 
-- **Rex Program Resume:** whether Rex brings the agent back on its own with
-  [Program Resume](https://www.superlogical.com/rex/docs/build/program-resume)
-  (OSC 7577). **✅ built in** means Rex resumes it, and in a terminal where
-  Rex does, this tool doesn't save or resume that agent's chats (on older
-  Rex versions without Program Resume, this tool still resumes it). **➖ not
-  yet** means the agent doesn't report a resume command to Rex, so this tool
-  is what brings its chat back. Rex already ships trust rules for Codex and
-  OpenCode, so they may move to ✅ once those agents report to Rex; when one
-  does, add it to `REX_AGENT_RESTORE_REX_RESUMES` (see [Settings](#settings)).
+| Agent | Tested | How it hooks in | Resumes with |
+| --- | --- | --- | --- |
+| Claude Code | ✅ real test | `SessionStart` hook | `claude --resume <id>` |
+| OpenCode 2.x | ✅ real test | TUI plugin | `opencode --session <id>` |
+| Codex | 🧪 beta | `SessionStart` hook (approve once in `/hooks`) | `codex resume <id>` |
+| Grok Build | 🧪 beta | `SessionStart` hook | `grok --resume <id>` |
+| Gemini CLI | 🧪 beta | `SessionStart` hook | `gemini --resume <id>` |
+| GitHub Copilot CLI | 🧪 beta | `SessionStart` hook | `copilot --resume=<id>` |
+| Cursor Agent | 🧪 beta | `sessionStart` hook | `cursor-agent --resume <id>` |
+| Factory Droid | 🧪 beta | `SessionStart` hook | `droid --resume <id>` |
+| Antigravity CLI | 🧪 beta | `SessionStart` and `PreInvocation` hooks | `agy --conversation <id>` |
+| Devin CLI | 🧪 beta | `SessionStart` hook | `devin --resume <id>` |
+| Kimi Code | 🧪 beta | `SessionStart` hook | `kimi --session <id>` |
+| Qoder CLI | 🧪 beta | `SessionStart` hook | `qoder --resume <id>` |
+| Qwen Code | 🧪 beta | `SessionStart` hook | `qwen --resume <id>` |
+| Letta Code | 🧪 beta | `SessionStart` hook | `letta --conversation <id>` |
+| pi | 🧪 beta | extension | `pi --session <file>` |
+| oh-my-pi | 🧪 beta | extension | `omp --resume=<file>` |
+| Kilo Code CLI | 🧪 beta | plugin | `kilo --session <id>` |
+
 - **✅ real test:** run with the real agent through a full save, Rex restart, and
   resume.
 - **🧪 beta:** built from the agent's own documentation and source. Automated
@@ -136,14 +119,44 @@ If an agent doesn't come back for you, please
 output of `REX_AGENT_RESTORE_DEBUG=1`. Reports that a beta agent works are
 welcome too.
 
-**Claude Code and Rex's own resume.** Newer Rex versions restart Claude Code
-themselves after a restart (Rex's
-[Program Resume](https://www.superlogical.com/rex/docs/build/program-resume):
-Claude Code reports its resume command to the terminal). In a terminal where
-Rex does that, this tool leaves Claude Code alone: it doesn't save its chats, `capture` skips it, and a
-chat saved earlier isn't resumed a second time. Older Rex versions don't offer
-Program Resume, so there it keeps working as before. To pick which agents are
-left to Rex, set `REX_AGENT_RESTORE_REX_RESUMES` (see [Settings](#settings)).
+### How to check for native support
+
+Run `rex-agent-restore audit` after updating Rex or any agent. Use
+`rex-agent-restore audit --json` for scripts. Both read the live Rex server
+and local metadata. They never type commands, start agents or change records.
+The output omits command arguments, environment values, chat IDs and paths.
+
+| Owner | Meaning |
+| --- | --- |
+| `rex` | Rex chose and trusted a resume command. |
+| `restore` | The shell integration has a saved fallback. The configured mode controls whether it launches automatically. |
+| `override` | A manual setting delegates to Rex without a live report. |
+| `mismatch` | The saved fallback points to a different agent or chat. Check it before restarting Rex. |
+| `uncovered` | An agent is visible but has neither a trusted report nor an active fallback. |
+| `none` | No agent or saved chat was identified. |
+
+`SAVED` indicates an active pane record. `BACKUP` indicates a recent recovery
+copy. A hook may run before the agent reports to Rex, so a saved record can
+coexist with a native report. The shell checks again before launching.
+`audit --json` reports `matches` when it can compare the saved ID with a
+standard Codex or Claude resume UUID. A null value means the comparison
+was unavailable. An agent mismatch also returns false.
+`unavailable` means the server could not provide the report. An empty
+report list appears as `none`. Neither is proof that an agent lacks support.
+
+Codex can compact an attached chat in the same process as its parent.
+When `sqlite3` and Codex's parent metadata are available, the hook ignores
+these child events so the pane keeps its parent chat. Explicit resumes
+can still select the attached chat.
+
+For example, [Codex 0.176.0](https://github.com/openai/codex/releases/tag/rust-v0.176.0)
+added terminal resume. On Rex Server 1.0.1 for macOS, a report using the
+absolute path to Codex can get `no_rule` even though `rex config check`
+shows a rule for `codex resume <uuid>`. The fallback stays active in that case.
+[Pi](https://github.com/earendil-works/pi/releases/tag/v1.7.0),
+[Copilot CLI](https://github.com/github/copilot-cli/releases/tag/v1.0.119)
+and [OpenCode's Rust client](https://github.com/anomalyco/opencode/pull/68784)
+also support reporting. Check each live pane for the decision.
 
 **Not supported yet:**
 - **Hermes Agent:** runs every chat in one shared background process, so a chat
@@ -189,7 +202,7 @@ restored.
 
 | | rexurrect | Rex Agent Restore |
 | --- | --- | --- |
-| Agents it resumes | Claude Code and Codex (others if you write the definition) | 16 built in, plus Claude Code where Rex can't resume it itself |
+| Agents it resumes | Claude Code and Codex (others if you write the definition) | 17 fallback integrations |
 | Scrollback and last command | ✅ | ❌ |
 | After a restart | Closes the sessions Rex restored and rebuilds them from its snapshot, with new pane IDs | Keeps the sessions and pane IDs Rex restored |
 | Background process | Yes: a save every 15 minutes | No |
@@ -198,8 +211,7 @@ restored.
 
 **Use one or the other, not both.** rexurrect closes the panes Rex restored
 and makes new ones. Rex Agent Restore saves each chat under its pane's ID, so
-it can't find the chats in the new panes, and agents other than Claude Code
-and Codex come back as plain shells.
+it can't find the chats in the new panes, and chats may open in plain shells.
 
 ## How it works
 
@@ -225,9 +237,13 @@ and Codex come back as plain shells.
    (fish has Rex type the command into the pane instead, so it runs like a
    command you typed.)
 
-**Where Rex has [Program Resume](https://www.superlogical.com/rex/docs/build/program-resume),
-Claude Code skips all three steps:** Rex saves and resumes its chat, and this
-tool stays out of the way (see [Supported agents](#supported-agents)).
+**Native handoff.** The hook keeps a seven-day recovery copy when Rex
+chooses and trusts the agent's report. At startup, the integration also
+checks for a queued Rex job before the agent has a chance to report again.
+This check uses the shell variables `rex_argv` and `rex_fallback_job`
+observed on Rex 1.0.1 with zsh. These details may change between releases.
+If a native launch fails, use the [recovery commands](#recover-chats-after-a-failed-restart).
+Rex Agent Restore never adds a trust rule.
 
 The hook works out which agent is really running from the process tree. So:
 - Subagents never replace a pane's saved chat.
@@ -259,8 +275,7 @@ the agent. Outside Rex it does nothing.
 <summary><b>Exact entries, file by file</b></summary>
 
 **Claude Code**: `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR`). The hook
-is added even where Rex resumes Claude Code itself; there it saves nothing, and
-on older Rex versions it keeps working. Adds to `hooks.SessionStart`:
+keeps a recovery copy when Rex handles the launch. Adds to `hooks.SessionStart`:
 ```json
 { "hooks": [ { "type": "command", "command": "'/opt/homebrew/bin/rex-agent-restore' hook claude", "timeout": 10 } ] }
 ```
@@ -406,7 +421,7 @@ These two commands only read, and never change, another tool's files:
 - **`capture`**:
   - For each agent running in a Rex pane, it reads Claude Code's
     `~/.claude/sessions/<pid>.json`, which holds that process's chat ID.
-    (Where Rex resumes Claude Code itself, `capture` skips Claude Code panes.)
+    It skips panes where Rex has already chosen and trusted the agent.
   - For Codex, it reads the thread list in `~/.codex/state_*.sqlite`.
   - For oh-my-pi, it asks `lsof` which chat file under
     `~/.omp/agent/sessions/` the process has open.
@@ -430,6 +445,7 @@ palette has three actions for doing it by hand:
 From the command line:
 
 ```text
+rex-agent-restore audit          check live restore coverage and trust reasons
 rex-agent-restore list           show saved chats
 rex-agent-restore recent         show recent backups by pane
 rex-agent-restore capture        save the chats of agents running right now
@@ -478,7 +494,7 @@ as environment variables.
 | `REX_AGENT_RESTORE_MODE=off` | do nothing; use the palette actions instead |
 | `REX_AGENT_RESTORE_CODEX_INTERVAL_MS=750` | Codex launch interval in milliseconds for automatic restores and `resume-all`. Set to `0` to disable staggering. |
 | `REX_AGENT_RESTORE_<AGENT>_ARGS="..."` | extra arguments for that agent's resume command, e.g. `REX_AGENT_RESTORE_CLAUDE_ARGS="--model opus"` |
-| `REX_AGENT_RESTORE_REX_RESUMES="claude"` | agents left to Rex's own resume, in terminals where Rex has it (default `claude`; space-separated; empty resumes them here too) |
+| `REX_AGENT_RESTORE_REX_RESUMES=""` | Optional space-separated list of agents to leave to Rex when OSC 7577 is available but no report can be read. Defaults to empty. Explicit rejections keep the fallback. |
 | `REX_AGENT_RESTORE_DISABLE=1` | stop saving chats |
 | `REX_AGENT_RESTORE_DEBUG=1` | log hook decisions to `~/.local/state/rex-agent-restore/debug.log` |
 

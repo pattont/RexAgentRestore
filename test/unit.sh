@@ -23,7 +23,7 @@ mkdir -p "$HOME"
 unset ZDOTDIR XDG_CONFIG_HOME XDG_STATE_HOME CLAUDE_CONFIG_DIR CODEX_HOME GROK_HOME REX_CONFIG
 unset REX_AGENT_RESTORE_MODE REX_AGENT_RESTORE_DISABLE GROK_SESSION_ID CODEX_THREAD_ID
 # Rex sets this in terminals with Program Resume; tests opt in per case.
-unset OSC7577_TOKEN REX_AGENT_RESTORE_REX_RESUMES
+unset OSC7577_TOKEN REX_AGENT_RESTORE_REX_RESUMES REX_SERVER REX_SESSION REX_BLOCK _REX_AGENT_RESTORE_NATIVE_JOB
 unset REX_AGENT_RESTORE_CODEX_INTERVAL_MS
 export SHELL=/bin/zsh
 export REX_AGENT_RESTORE_STATE_DIR="$T/state"
@@ -262,6 +262,18 @@ run_hook codex codex "$(json SessionStart codex-1)" REX_BLOCK=$B1 CODEX_THREAD_I
 check "codex chat started inside another codex chat is ignored" '[ ! -e "$F1" ]'
 run_hook codex codex "$(json SessionStart codex-1)" REX_BLOCK=$B1 CODEX_THREAD_ID=codex-1
 check "codex chat recorded" '[ "$(jq -r .agent "$F1")/$(jq -r .chat_id "$F1")" = codex/codex-1 ]'
+if command -v sqlite3 >/dev/null 2>&1; then
+  parent=019abcde-1234-7890-8123-123456789abc
+  child=019abcde-1234-7890-8123-123456789def
+  mkdir -p "$HOME/.codex"
+  sqlite3 "$HOME/.codex/state_5.sqlite" "create table threads(id text, attached_thread_parent_id text);
+    insert into threads values('$parent',null),('$child','$parent');"
+  run_hook codex codex "$(json SessionStart "$parent")" REX_BLOCK=$B1
+  run_hook codex codex "$(json SessionStart "$child" compact)" REX_BLOCK=$B1
+  check "compacting an attached Codex chat preserves its parent" '[ "$(jq -r .chat_id "$F1")" = "$parent" ]'
+  run_hook codex codex "$(json SessionStart "$child" resume)" REX_BLOCK=$B1
+  check "explicit resume can still open the attached chat" '[ "$(jq -r .chat_id "$F1")" = "$child" ]'
+fi
 
 rm -f "$F1"
 run_hook node claude "$(json SessionStart via-node)" REX_BLOCK=$B1
@@ -329,28 +341,73 @@ check "grok resume command" '[ "$(REX_BLOCK=$B1 "$BIN" resume-command | sed "s/.
 rm -f "$T/fakebin/grok"
 check "no plan when the agent isn't installed" '! REX_BLOCK=$B1 PATH="$T/fakebin:/usr/bin:/bin" "$BIN" restore-plan >/dev/null 2>&1'
 
-echo "Rex resumes Claude itself"
-# Where Rex has Program Resume (it sets OSC7577_TOKEN), Claude Code reports
-# its own resume command and Rex restarts it, so we must not resume it again.
+echo "Program Resume"
 B9=block:01a1aaaa-0000-7000-8000-000000000009
-F9="$STATE/01a1aaaa-0000-7000-8000-000000000009.json"
-run_hook claude claude "$(json SessionStart rx-1)" REX_BLOCK=$B9 OSC7577_TOKEN=t
-check "rex resume: claude chat isn't saved where Rex resumes it" '[ ! -e "$F9" ]'
-run_hook codex codex "$(json SessionStart rx-cx)" REX_BLOCK=$B9 OSC7577_TOKEN=t
-check "rex resume: other agents are still saved" '[ "$(jq -r .chat_id "$F9" 2>/dev/null)" = rx-cx ]'
-run_hook claude claude "$(json SessionStart rx-2)" REX_BLOCK=$B9 OSC7577_TOKEN=t
-check "rex resume: claude starting in a pane drops the chat saved there before" '[ ! -e "$F9" ]'
-run_hook claude claude "$(json SessionStart rx-3)" REX_BLOCK=$B9 OSC7577_TOKEN=t REX_AGENT_RESTORE_REX_RESUMES=
-check "rex resume: an empty REX_AGENT_RESTORE_REX_RESUMES keeps saving claude" '[ "$(jq -r .chat_id "$F9" 2>/dev/null)" = rx-3 ]'
-run_hook claude claude "$(json SessionStart rx-4)" REX_BLOCK=$B9 OSC7577_TOKEN=t REX_AGENT_RESTORE_REX_RESUMES=codex
-check "rex resume: REX_AGENT_RESTORE_REX_RESUMES picks the agents" '[ "$(jq -r .chat_id "$F9" 2>/dev/null)" = rx-4 ]'
-check "rex resume: older Rex (no OSC7577_TOKEN) still gets a restore plan" 'REX_BLOCK=$B9 "$BIN" restore-plan | sed -n 3p | grep -q "claude --resume"'
-plan="$(REX_BLOCK=$B9 OSC7577_TOKEN=t "$BIN" restore-plan)"
-check "rex resume: a claude chat saved earlier isn't resumed again" '[ -z "$plan" ] && [ ! -e "$F9" ]' "$plan"
-run_hook claude claude "$(json SessionStart rx-5)" REX_BLOCK=$B9
-plan="$(REX_BLOCK=$B9 OSC7577_TOKEN=t REX_AGENT_RESTORE_REX_RESUMES='' "$BIN" restore-plan)"
-check "rex resume: an empty setting resumes claude here too" 'printf "%s\n" "$plan" | sed -n 3p | grep -q "claude --resume"' "$plan"
-rm -f "$F9"
+F9="$STATE/${B9#block:}.json"
+backup9="$T/state/recent/${B9#block:}.json"
+cat > "$T/fakebin/rex" <<'EOF'
+#!/bin/sh
+case "$*" in
+  *' ls --json') echo '{"sessions":[{"session_id":"session:a","label":"Test"}]}' ;;
+  *' block ls '*) echo '{"blocks":[{"block_id":"block:01a1aaaa-0000-7000-8000-000000000009"}]}' ;;
+  *' program_resume_records')
+    [ "${REPORT:-}" != fail ] || exit 1
+    printf '%s\n' "${REPORT:-}" ;;
+  *' process') echo '{"foreground":{"name":"zsh"}}' ;;
+  *' send '*) echo sent >> "$HOME/sent" ;;
+esac
+EOF
+chmod +x "$T/fakebin/rex"
+trusted='{"records":[{"program":"codex","chosen":true,"trusted":true,"command":["codex","resume","sensitive"],"env":{"key":"sensitive"}}]}'
+rejected='{"records":[{"program":"codex","chosen":true,"untrusted_reason":"no_rule","command":["/private/sensitive/codex","resume","sensitive"]}]}'
+run_hook claude claude "$(json SessionStart rx-1)" REX_BLOCK=$B9 OSC7577_TOKEN=t REPORT='{"records":[]}'
+check "token alone never cedes a chat to Rex" '[ "$(jq -r .chat_id "$F9")" = rx-1 ]'
+run_hook claude claude "$(json SessionStart rx-2)" REX_BLOCK=$B9 OSC7577_TOKEN=t REPORT='{"records":[{"program":"claude","chosen":true,"trusted":true}]}'
+check "a trusted Claude chat remains recoverable" '[ ! -e "$F9" ] && [ "$(jq -r .chat_id "$backup9")" = rx-2 ]'
+run_hook codex codex "$(json SessionStart native)" REX_BLOCK=$B9 REPORT="$trusted"
+check "trusted Codex uses Rex even when its hook lacks the token" '[ ! -e "$F9" ] && [ "$(jq -r .chat_id "$backup9")" = native ]'
+run_hook codex codex "$(json SessionStart fallback)" REX_BLOCK=$B9 REPORT="$rejected" OSC7577_TOKEN=t REX_AGENT_RESTORE_REX_RESUMES=codex
+check "chosen but rejected Codex stays active even with an opt-in" '[ "$(jq -r .chat_id "$F9")" = fallback ]'
+export REX_AGENT_RESTORE_CODEX_INTERVAL_MS=0
+for report in fail nonsense '{"records":[]}' "$rejected" '{"records":[{"program":"codex","chosen":false,"trusted":true}]}' '{"records":[{"program":"claude","chosen":true,"trusted":true}]}' ; do
+  plan="$(REPORT="$report" "$BIN" restore-plan "$B9")"
+  check "missing, unsupported, rejected or unrelated reports keep fallback" 'echo "$plan" | grep -q "codex resume" && [ -f "$F9" ]' "$plan"
+done
+out="$(REPORT="$rejected" "$BIN" audit --json)"
+summary="$(jq -r '.[0] | [.owner,.native,.reason,.absolute_path,.saved] | join(",")' <<< "$out")"
+check "audit shows fallback and explains absolute path rejection" "[ '$summary' = 'restore,untrusted,no_rule,true,true' ]" "$out"
+check "audit redacts arguments and paths" '[[ "$out" != *sensitive* ]]'
+uuid=019abcde-1234-7890-8123-123456789abc
+different="${rejected//sensitive/$uuid}"
+out="$(REPORT="$different" "$BIN" audit --json)"
+check "audit flags a stale chat without exposing the reported ID" '[[ "$out" != *"$uuid"* ]] && jq -e '\''.[0] | .matches == false and .owner == "mismatch"'\'' <<< "$out" >/dev/null' "$out"
+run_hook codex codex "$(json SessionStart "$uuid")" REX_BLOCK=$B9 REPORT="$different"
+out="$(REPORT="$different" "$BIN" audit --json)"
+check "audit verifies the fallback chat against a reported Codex ID" 'jq -e '\''.[0] | .matches == true and .owner == "restore"'\'' <<< "$out" >/dev/null' "$out"
+run_hook codex codex "$(json SessionStart fallback)" REX_BLOCK=$B9 REPORT="$rejected"
+out="$(REPORT="$trusted" "$BIN" audit)"
+check "audit is read-only and redacts secrets" '[[ "$out" = *trusted* && "$out" != *sensitive* && -e "$F9" && ! -e "$HOME/sent" ]]' "$out"
+out="$(REPORT="$trusted" "$BIN" resume "$B9")"
+check "manual restore skips trusted panes" '[[ "$out" = *skipped* && ! -e "$HOME/sent" ]]'
+plan="$(REPORT="$trusted" "$BIN" restore-plan "$B9")"
+check "late native trust suppresses a saved plan and keeps a backup" '[ -z "$plan" ] && [ ! -e "$F9" ] && grep -q fallback "$backup9"'
+out="$(REPORT="$rejected" "$BIN" audit --json)"
+check "a backup alone does not cover a rejected report" 'jq -e '\''.[0] | .backup and (.saved | not) and .owner == "uncovered"'\'' <<< "$out" >/dev/null' "$out"
+run_hook claude claude "$(json SessionStart rx-3)" REX_BLOCK=$B9 OSC7577_TOKEN=t REX_AGENT_RESTORE_REX_RESUMES=claude REPORT=fail
+check "explicit delegation remains available on older servers" '[ ! -e "$F9" ] && grep -q rx-3 "$backup9"'
+run_hook codex codex "$(json SessionStart pending)" REX_BLOCK=$B9 REPORT=fail
+out="$(REX_BLOCK=$B9 _REX_AGENT_RESTORE_OWNER='' zsh -f -i -c "source '$ROOT/share/rex-agent-restore/rex-agent-restore.zsh'; rex_argv=(codex resume pending); rex_fallback_job=0; _rex_agent_restore_precmd" 2>&1)"
+check "a queued native job wins before the first report" '[[ "$out" != *resuming* && ! -e "$F9" ]] && grep -q pending "$backup9"' "$out"
+run_hook codex codex "$(json SessionStart queued-bash)" REX_BLOCK=$B9 REPORT=fail
+out="$(REX_BLOCK=$B9 _REX_AGENT_RESTORE_OWNER='' bash --norc -i -c "source '$ROOT/share/rex-agent-restore/rex-agent-restore.bash'; rex_argv=(codex resume pending); rex_fallback_job=0; _rex_agent_restore_prompt" 2>&1)"
+check "bash skips a queued native job" '[[ "$out" != *resuming* && ! -e "$F9" ]] && grep -q queued-bash "$backup9"' "$out"
+if command -v fish >/dev/null 2>&1; then
+  run_hook codex codex "$(json SessionStart queued-fish)" REX_BLOCK=$B9 REPORT=fail
+  out="$(REX_BLOCK=$B9 _REX_AGENT_RESTORE_OWNER='' fish --no-config -i -c "source '$ROOT/share/rex-agent-restore/rex-agent-restore.fish'; set rex_argv codex resume pending; set rex_fallback_job 0; _rex_agent_restore_prompt" 2>&1)"
+  check "fish skips a queued native job" '[[ "$out" != *resuming* && ! -e "$F9" ]] && grep -q queued-fish "$backup9"' "$out"
+fi
+rm -f "$F9" "$backup9"
+unset REX_AGENT_RESTORE_CODEX_INTERVAL_MS
 
 echo "capture"
 # A fake rex that reports one pane running oh-my-pi, and a process holding a
@@ -360,6 +417,7 @@ cat > "$T/fakebin/rex" <<'EOF'
 case "$*" in
   *" ls --json")          printf '{"sessions":[{"session_id":"session:cap"}]}\n' ;;
   *" block ls "*"--json") printf '{"blocks":[{"block_id":"block:%s"}]}\n' "$FAKE_BLOCK" ;;
+  *" program_resume_records") [ "${FAKE_NAME:-}" = claude ] || exit 1; echo '{"records":[{"program":"claude","chosen":true,"trusted":true}]}' ;;
   *" block call "*)       printf '{"foreground":{"name":"%s","argv0":"%s","pid":%s,"cwd":"%s"}}\n' "${FAKE_NAME:-omp}" "${FAKE_NAME:-omp}" "$FAKE_PID" "$FAKE_CWD" ;;
 esac
 EOF
@@ -548,7 +606,7 @@ echo "fish integration"
 if command -v fish >/dev/null 2>&1; then
   FS="$ROOT/share/rex-agent-restore/rex-agent-restore.fish"
   # Fish types the resume command into the pane through Rex: a fake rex logs it.
-  printf '#!/bin/sh\nprintf "%%s|" "$@" >> "%s"\necho >> "%s"\nexit ${FAKE_REX_EXIT:-0}\n' "$T/rex.log" "$T/rex.log" > "$T/fakebin/rex"
+  printf '#!/bin/sh\ncase "$*" in *program_resume_records) exit 1 ;; esac\nprintf "%%s|" "$@" >> "%s"\necho >> "%s"\nexit ${FAKE_REX_EXIT:-0}\n' "$T/rex.log" "$T/rex.log" > "$T/fakebin/rex"
   chmod +x "$T/fakebin/rex"
   fish_run() { REX_BLOCK=$B1 _REX_AGENT_RESTORE_OWNER='' fish --no-config -i -c "source '$FS'; $1" 2>&1; }
   old_record() { jq -cn --arg b $B1 --arg c "$CWD" '{block_id:$b, agent:"claude", chat_id:"fish-chat", cwd:$c, shell_token:"old-shell"}' > "$F1"; }

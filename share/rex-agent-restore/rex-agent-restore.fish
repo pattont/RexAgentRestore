@@ -63,6 +63,11 @@ end
 # (https://github.com/fish-shell/fish-shell/issues/13104), and skipping
 # fish's prompt query to avoid that leaves the execute waiting for a keypress.
 function _rex_agent_restore_run
+    # Rex can queue a native job before the first live report exists.
+    set -lx _REX_AGENT_RESTORE_NATIVE_JOB 0
+    if set -q rex_argv[1]; and set -q rex_fallback_job
+        set _REX_AGENT_RESTORE_NATIVE_JOB 1
+    end
     set -l plan ("$_rex_agent_restore_bin" restore-plan 2>/dev/null); or return 0
     set -l mode $plan[1]
     set -l desc $plan[2]
